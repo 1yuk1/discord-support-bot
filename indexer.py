@@ -22,6 +22,7 @@ from bot.knowledge import (
     find_synonym_conflicts,
     load_knowledge,
 )
+from bot.rag import FTS_FILENAME, build_fts_index
 
 reconfigure = getattr(sys.stdout, "reconfigure", None)
 if reconfigure:
@@ -118,8 +119,9 @@ def main() -> None:
         },
     )
 
-    print("Индексация...")
+    print("Индексация векторов и лексического FTS5...")
     index_knowledge(knowledge_base, embedder, collection)
+    build_fts_index(knowledge_base, db_path / FTS_FILENAME)
     report(knowledge_base)
     print("\nИндексация завершена.")
 

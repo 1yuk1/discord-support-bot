@@ -149,6 +149,9 @@ def _do_resume_bot(channel) -> str:
         return "Нет данных о канале"
 
     state["human_mode"] = False
+    state["ticket_status"] = "AUTO_SUPPORT"
+    state["transfer_reason"] = ""
+    state["collect_step_count"] = 0
     store.touch(state)
     store.mark_dirty()
     store.save(force=True)
@@ -176,12 +179,14 @@ def _do_status(channel) -> str:
     if state.get("bot_disabled"):
         answering = "нет, выключен командой /stop"
     elif state.get("human_mode"):
-        answering = "нет, тикет передан человеку"
+        reason = state.get("transfer_reason") or "эскалация"
+        answering = f"нет, тикет передан человеку ({reason})"
     else:
         answering = "да"
 
     lines = [
         f"отвечает: {answering}",
+        f"статус цикла: {state.get('ticket_status', 'AUTO_SUPPORT')}",
         f"human_mode: {state.get('human_mode')}",
         f"выключен вручную: {state.get('bot_disabled')}",
     ]
@@ -190,8 +195,15 @@ def _do_status(channel) -> str:
     lines += [
         f"модель: {models.get()}",
         f"сообщений в истории: {len(state.get('history', []))}",
+        f"шагов уточнения: {state.get('collect_step_count', 0)}",
         f"последняя активность: {last_activity_text}",
     ]
+    facts = store.flat_facts(state)
+    if facts:
+        facts_str = ", ".join(f"{k}={v}" for k, v in sorted(facts.items()))
+        lines.append(f"собранные данные: {facts_str}")
+    if state.get("summary_draft"):
+        lines.append(f"заметка: {state['summary_draft']}")
     return "\n".join(lines)
 
 
@@ -288,8 +300,14 @@ def _do_reminders_toggle(channel, enabled: bool) -> str:
 
 def _do_reminders_status(channel) -> str:
     category_id = getattr(channel, "category_id", None)
-    config = settings.reminder_config_for(category_id)
+    guild = getattr(channel, "guild", None)
+    guild_id = getattr(guild, "id", None) if guild is not None else None
+    config = settings.reminder_config_for(category_id, guild_id)
     state = store.get(channel.id)
+
+    consecutive = int(state.get("reminder_consecutive_count", 0) or 0) if state is not None else 0
+    max_consecutive = int(config.get("max_consecutive", 0) or 0)
+    is_afk = max_consecutive > 0 and consecutive >= max_consecutive
 
     lines = []
     if not settings.REMINDERS_ENABLED:
@@ -300,19 +318,22 @@ def _do_reminders_status(channel) -> str:
         lines.append("не работают: не задан ping_role_ids для этой категории")
     elif state is not None and state.get("reminders_disabled"):
         lines.append("в этом канале: выключены командой /reminders off")
+    elif is_afk:
+        lines.append(f"в этом канале: AFK (отправлено {consecutive}/{max_consecutive}, ждём ответ персонала)")
     else:
         lines.append("в этом канале: включены")
 
     lines += [
-        f"порог простоя: {config.get('idle_hours')}ч",
-        f"повтор не чаще: {config.get('repeat_hours')}ч",
+        f"расписание: {reminders.format_schedule(config.get('schedule'))}",
+        f"лимит подряд (до AFK): {max_consecutive if max_consecutive > 0 else 'без лимита'}",
+        f"порог простоя (fallback): {config.get('idle_hours')}ч",
+        f"повтор (fallback): {config.get('repeat_hours')}ч",
         f"лимит в сутки: {config.get('max_per_day')}",
         f"режим текста: {config.get('message_mode')}",
         f"роли для пинга: {config.get('ping_role_ids') or 'не заданы'}",
         f"роли персонала: {config.get('staff_role_ids') or 'не заданы'}",
     ]
 
-    guild = getattr(channel, "guild", None)
     ping_roles = config.get("ping_role_ids") or []
     if guild is not None and ping_roles:
         valid_roles = [r for r in ping_roles if guild.get_role(r) is not None]
@@ -326,6 +347,7 @@ def _do_reminders_status(channel) -> str:
             lines.append(f"игрок ждёт: {hours:.1f}ч")
         else:
             lines.append("игрок ждёт: нет (последним отвечал персонал)")
+        lines.append(f"отправлено подряд: {consecutive}/{max_consecutive if max_consecutive > 0 else '∞'}")
         lines.append(f"отправлено за сутки: {state.get('reminder_count_today', 0)}")
 
     return "\n".join(lines)
@@ -604,7 +626,8 @@ def _register_slash_commands(bot, agent, router=None) -> None:
             return
 
         try:
-            summary = await asyncio.to_thread(agent.summarize_ticket, transcript)
+            asum = getattr(agent, "asummarize_ticket", None)
+            summary = await asum(transcript) if callable(asum) else await asyncio.to_thread(agent.summarize_ticket, transcript)
         except Exception as exc:
             log_exception(
                 "Не удалось сгенерировать сводку", exc, channel_id=interaction.channel.id
@@ -783,7 +806,8 @@ def _register_prefix_commands(bot, agent, router=None) -> None:
 
         try:
             async with ctx.channel.typing():
-                summary = await asyncio.to_thread(agent.summarize_ticket, transcript)
+                asum = getattr(agent, "asummarize_ticket", None)
+                summary = await asum(transcript) if callable(asum) else await asyncio.to_thread(agent.summarize_ticket, transcript)
         except Exception as exc:
             log_exception("Не удалось сгенерировать сводку", exc, channel_id=ctx.channel.id)
             await safe_send(ctx.channel, "⚠️ Не удалось сделать сводку. Подробности в логах.")

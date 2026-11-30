@@ -93,3 +93,26 @@ def test_fatal_error_instantly_trips_circuit_breaker():
     # Количество вызовов primary не увеличилось, т.к. он в кулдауне
     assert len(primary.chat.completions.calls) == 1
     assert len(fallback.chat.completions.calls) == 2
+
+
+def test_all_providers_in_circuit_breaker_returns_clean_error_not_assertion():
+    """Если все провайдеры в Circuit Breaker, бот не должен падать с AssertionError."""
+    import time
+    from bot.llm import ERROR_RATE_LIMIT
+
+    agent, _, _ = make_agent(["ok"], ["ok"])
+    for p in agent._providers:
+        p.circuit_open_until = time.time() + 600
+
+    ans = agent.generate_answer("вопрос")
+    assert ans == ERROR_RATE_LIMIT
+
+
+def test_empty_response_is_retryable_and_does_not_instantly_trip_circuit():
+    """Пустой ответ reasoning-модели должен повторяться, а не сразу отключать провайдер на 600с."""
+    agent, primary, fallback = make_agent(["", "Успешный повтор"], ["Резерв"])
+
+    ans = agent.generate_answer("вопрос")
+    assert ans == "Успешный повтор"
+    assert len(primary.chat.completions.calls) == 2
+    assert len(fallback.chat.completions.calls) == 0

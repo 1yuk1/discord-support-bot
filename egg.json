@@ -50,12 +50,52 @@
         },
         {
             "name": "OpenRouter Model",
-            "description": "Модель для ответов, например mimo-2.5-pro или openai/gpt-4o-mini",
+            "description": "Модель для ответов, например openai/gpt-4o-mini, google/gemini-2.5-flash или deepseek/deepseek-chat-v3-0324",
             "env_variable": "OPENROUTER_MODEL",
             "default_value": "mimo-2.5-pro",
             "user_viewable": true,
             "user_editable": true,
             "rules": "nullable|string",
+            "field_type": "text"
+        },
+        {
+            "name": "OpenRouter Reasoning Effort",
+            "description": "Уровень рассуждений (reasoning) для thinking-моделей OpenRouter: none, minimal, low, medium, high или пусто (выкл). По умолчанию low — экономит токены.",
+            "env_variable": "OPENROUTER_REASONING_EFFORT",
+            "default_value": "low",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string",
+            "field_type": "text"
+        },
+        {
+            "name": "AI Max Tokens",
+            "description": "Максимум исходящих токенов на один ответ (по умолчанию 1024 — достаточно для ответа и защищает от перерасхода)",
+            "env_variable": "AI_MAX_TOKENS",
+            "default_value": "1024",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|integer",
+            "field_type": "text"
+        },
+        {
+            "name": "Image Max Per Request",
+            "description": "Максимум скриншотов в одном запросе к AI (по умолчанию 2)",
+            "env_variable": "IMAGE_MAX_PER_REQUEST",
+            "default_value": "2",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|integer",
+            "field_type": "text"
+        },
+        {
+            "name": "Image Detail",
+            "description": "Качество анализа скриншотов: low (дешевле), auto (баланс), high",
+            "env_variable": "IMAGE_DETAIL",
+            "default_value": "auto",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|in:low,auto,high",
             "field_type": "text"
         },
         {
@@ -163,6 +203,16 @@
             "description": "Сколько блоков базы знаний передавать в AI на один вопрос",
             "env_variable": "SEARCH_TOP_K",
             "default_value": "2",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|numeric",
+            "field_type": "text"
+        },
+        {
+            "name": "Chroma Distance Threshold",
+            "description": "Порог косинусного расстояния RAG (для e5-large-instruct оптимально 0.25; чем меньше, тем строже отбор)",
+            "env_variable": "CHROMA_DISTANCE_THRESHOLD",
+            "default_value": "0.25",
             "user_viewable": true,
             "user_editable": true,
             "rules": "nullable|numeric",
@@ -279,10 +329,30 @@
             "field_type": "text"
         },
         {
+            "name": "Reminder Max Consecutive",
+            "description": "Максимум напоминаний подряд без ответа персонала, после чего тикет уходит в AFK до ответа персонала (по умолчанию 3)",
+            "env_variable": "REMINDER_MAX_CONSECUTIVE",
+            "default_value": "3",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|integer",
+            "field_type": "text"
+        },
+        {
+            "name": "Reminder Schedule",
+            "description": "Интервалы между напоминаниями через запятую (например 1h,6h,1d). После отправки всех напоминаний бот уходит в AFK до ответа персонала.",
+            "env_variable": "REMINDER_SCHEDULE",
+            "default_value": "1h,6h,1d",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string",
+            "field_type": "text"
+        },
+        {
             "name": "Reminder Message Mode",
-            "description": "llm — текст напоминания пишет модель под конкретный тикет; static — случайная заготовленная фраза.",
+            "description": "static — заготовленная фраза (0 токенов, рекомендуется); llm — текст напоминания пишет модель под тикет.",
             "env_variable": "REMINDER_MESSAGE_MODE",
-            "default_value": "llm",
+            "default_value": "static",
             "user_viewable": true,
             "user_editable": true,
             "rules": "nullable|string|in:llm,static",
@@ -423,6 +493,46 @@
             "description": "Автоматически проверять и обновлять индекс базы знаний при запуске бота (true/false)",
             "env_variable": "AUTO_UPDATE_CHROMA_DB",
             "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Server API Enabled",
+            "description": "Включить интеграцию с внутренним read-only API проекта (по умолчанию false до выдачи ключа и URL)",
+            "env_variable": "SERVER_API_ENABLED",
+            "default_value": "false",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Server API URL",
+            "description": "Базовый URL внутреннего HTTP API проекта (оставить пустым, если выключено)",
+            "env_variable": "SERVER_API_URL",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string",
+            "field_type": "text"
+        },
+        {
+            "name": "Server API Key",
+            "description": "Токен доступа к внутреннему read-only API проекта (оставить пустым, если выключено)",
+            "env_variable": "SERVER_API_KEY",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string",
+            "field_type": "text"
+        },
+        {
+            "name": "Server API Use Proxy",
+            "description": "Пускать ли запросы к внутреннему API проекта через прокси (true/false). По умолчанию false.",
+            "env_variable": "SERVER_API_USE_PROXY",
+            "default_value": "false",
             "user_viewable": true,
             "user_editable": true,
             "rules": "nullable|string|in:true,false",

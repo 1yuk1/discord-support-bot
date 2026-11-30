@@ -66,8 +66,9 @@ def record_activity(state: dict, is_staff_author: bool, is_bot_author: bool = Fa
     now = time.time()
     if is_staff_author:
         state["last_staff_message_time"] = now
-        # Персонал ответил — цикл напоминаний начинается заново.
+        # Персонал ответил — цикл напоминаний и AFK-пауза сбрасываются.
         state["last_reminder_time"] = 0.0
+        state["reminder_consecutive_count"] = 0
     else:
         state["last_player_message_time"] = now
 
@@ -135,8 +136,45 @@ def is_in_quiet_hours(config: dict, now_dt: datetime | None = None) -> bool:
         return current_time >= start_time or current_time < end_time
 
 
+def _resolve_schedule(config: dict) -> list:
+    """Возвращает расписание интервалов напоминаний в виде списка timedelta."""
+    raw = config.get("schedule")
+    if not raw:
+        return []
+    try:
+        return settings.parse_durations_list(raw)
+    except Exception:
+        return []
+
+
+def format_schedule(schedule) -> str:
+    """Форматирует расписание интервалов в компактную строку вида '1h → 6h → 1d'."""
+    if not schedule:
+        return "выключено (idle/repeat)"
+    parts: list[str] = []
+    for td in schedule:
+        secs = int(td.total_seconds())
+        if secs >= 86400 and secs % 86400 == 0:
+            parts.append(f"{secs // 86400}d")
+        elif secs >= 3600 and secs % 3600 == 0:
+            parts.append(f"{secs // 3600}h")
+        elif secs >= 60 and secs % 60 == 0:
+            parts.append(f"{secs // 60}m")
+        else:
+            parts.append(f"{secs}s")
+    return " → ".join(parts)
+
+
 def should_remind(state: dict, config: dict, now: float | None = None) -> bool:
-    """Пора ли напоминать в этом канале."""
+    """Пора ли напоминать в этом канале.
+
+    Логика паузы (AFK):
+      - отправляется не больше max_consecutive напоминаний подряд (по умолчанию 3);
+      - если задано расписание schedule (например ['1h', '6h', '1d']), интервал
+        выбирается по номеру шага (1-е через 1ч после игрока, 2-е через 6ч после 1-го,
+        3-е через 1д после 2-го);
+      - после достижения лимита бот уходит в AFK в этом тикете до ответа персонала.
+    """
     if not config.get("enabled"):
         return False
     if state.get("reminders_disabled"):
@@ -156,8 +194,18 @@ def should_remind(state: dict, config: dict, now: float | None = None) -> bool:
     if not started:
         return False
 
-    idle_seconds = max(float(config.get("idle_hours", 1)), 0) * 3600
-    if now_ts - started < idle_seconds:
+    consecutive = int(state.get("reminder_consecutive_count", 0) or 0)
+    schedule = _resolve_schedule(config)
+
+    if "max_consecutive" in config:
+        max_consecutive = int(config.get("max_consecutive") or 0)
+    elif schedule:
+        max_consecutive = len(schedule)
+    else:
+        max_consecutive = 0
+
+    if max_consecutive > 0 and consecutive >= max_consecutive:
+        # Достигнут лимит напоминаний подряд — режим AFK до ответа персонала.
         return False
 
     _reset_daily_counter_if_needed(state)
@@ -166,10 +214,21 @@ def should_remind(state: dict, config: dict, now: float | None = None) -> bool:
         return False
 
     last_reminder = float(state.get("last_reminder_time") or 0.0)
-    if last_reminder:
-        repeat_seconds = max(float(config.get("repeat_hours", 6)), 0) * 3600
-        if now_ts - last_reminder < repeat_seconds:
+    if schedule:
+        step_index = min(consecutive, len(schedule) - 1)
+        required_seconds = max(schedule[step_index].total_seconds(), 0.0)
+        reference_ts = last_reminder if (consecutive > 0 and last_reminder > 0) else started
+        if now_ts - reference_ts < required_seconds:
             return False
+    else:
+        idle_seconds = max(float(config.get("idle_hours", 1)), 0) * 3600
+        if now_ts - started < idle_seconds:
+            return False
+
+        if last_reminder:
+            repeat_seconds = max(float(config.get("repeat_hours", 6)), 0) * 3600
+            if now_ts - last_reminder < repeat_seconds:
+                return False
 
     return True
 
@@ -179,6 +238,7 @@ def register_sent(state: dict, now: float | None = None) -> None:
     _reset_daily_counter_if_needed(state)
     state["last_reminder_time"] = time.time() if now is None else now
     state["reminder_count_today"] = int(state.get("reminder_count_today", 0)) + 1
+    state["reminder_consecutive_count"] = int(state.get("reminder_consecutive_count", 0) or 0) + 1
 
 
 def static_phrase(config: dict) -> str:
@@ -310,8 +370,13 @@ class ReminderService:
             if not transcript:
                 return static_phrase(config)
 
+            acompose = getattr(self._agent, "acompose_reminder", None)
+            if callable(acompose):
+                coro = acompose(transcript)
+            else:
+                coro = asyncio.to_thread(compose, transcript)
             text = await asyncio.wait_for(
-                asyncio.to_thread(compose, transcript),
+                coro,
                 timeout=settings.AI_REQUEST_TIMEOUT_SECONDS + 10,
             )
             candidate = (text or "").strip()
@@ -406,6 +471,7 @@ class ReminderService:
                 # Обновляем состояние, чтобы следующий проход не повторял проверку.
                 state["last_staff_message_time"] = time.time()
                 state["last_reminder_time"] = 0.0
+                state["reminder_consecutive_count"] = 0
                 store.mark_dirty()
                 continue
 
@@ -446,9 +512,11 @@ class ReminderService:
         waited_hours = (time.time() - started) / 3600 if started else 0
         logger.info(
             "Напоминание отправлено | channel=%s | ожидание=%.1fч | "
-            "за сутки=%s/%s | роли=%s",
+            "подряд=%s/%s | за сутки=%s/%s | роли=%s",
             channel_label(channel),
             waited_hours,
+            state.get("reminder_consecutive_count"),
+            config.get("max_consecutive"),
             state.get("reminder_count_today"),
             config.get("max_per_day"),
             valid_role_ids,

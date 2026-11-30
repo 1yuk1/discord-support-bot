@@ -38,17 +38,32 @@ def test_regular_messages_do_not_escalate(message):
     "message",
     [
         "меня взломали",
-        "украли вещи",
-        "обжалую бан",
-        "хочу разбан",
+        "взломали аккаунт",
+        "украли аккаунт",
         "сетнули уровень",
-        "забыл пароль от аккаунта",
-        "reset password please",
+        "hacked my account",
+        "recover account",
+        "account recovery please",
     ],
 )
 def test_serious_complaints_force_transfer(message):
-    """Доступ к аккаунту и наказания бот не разруливает сам."""
+    """Экстренная компрометация аккаунта/базы принудительно уводит тикет к человеку."""
     assert should_force_human_transfer(message)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "сколько стоит разбан?",
+        "хочу купить разбан через бусти",
+        "сколько стоит размут в магазине?",
+        "как сменить пароль в хабе если помню старый?",
+        "ЖАЛОБЫ НА ИГРОКОВ И ОБЖАЛОВАНИЕ БАНОВ ПИШУТСЯ В ДРУГУЮ КАТЕГОРИЮ",
+    ],
+)
+def test_informational_queries_with_sensitive_roots_go_to_policy_not_blind_filter(message):
+    """Справочные вопросы про разбан/пароль и заглушки анкет не должны глушить бота до RAG."""
+    assert not should_force_human_transfer(message)
 
 
 @pytest.mark.parametrize(

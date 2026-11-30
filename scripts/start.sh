@@ -56,7 +56,7 @@ def feed(path: Path) -> None:
     digest.update(b"\n---file---\n")
 
 
-for name in ["indexer.py", "bot/knowledge.py", "bot/embeddings.py", "bot/text_utils.py"]:
+for name in ["indexer.py", "bot/knowledge.py", "bot/embeddings.py", "bot/text_utils.py", "bot/rag.py"]:
     path = Path(name)
     if path.exists():
         feed(path)
@@ -92,7 +92,7 @@ if [ -f "$signature_file" ]; then
     stored_signature=$(cat "$signature_file")
 fi
 
-if [ ! -f "chroma_db/chroma.sqlite3" ] || [ "$current_signature" != "$stored_signature" ]; then
+if [ ! -f "chroma_db/chroma.sqlite3" ] || [ ! -f "chroma_db/kb_fts.sqlite3" ] || [ "$current_signature" != "$stored_signature" ]; then
     echo "База знаний отсутствует или устарела, запускаю индексацию..."
     # Подпись пишем только после успешной индексации: иначе следующий старт
     # решит, что база готова, и бот упадёт на отсутствующей коллекции.

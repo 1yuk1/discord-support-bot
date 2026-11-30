@@ -426,3 +426,59 @@ def test_service_skips_when_bot_lacks_channel_permissions(reminder_environment, 
     assert run(service.run_once()) == 0
     assert agent.calls == 0
     assert channel.sent == []
+
+
+# ── Расписание 1h -> 6h -> 1d и AFK после 3 напоминаний ──────────────────────
+def test_schedule_three_consecutive_then_afk_until_staff_replies():
+    """3 напоминания с шагами 1h, 6h, 1d -> AFK; сброс только после ответа персонала."""
+    cfg = make_config(schedule=["1h", "6h", "1d"], max_consecutive=3, max_per_day=10)
+    t0 = 1_700_000_000.0
+    state = create_channel_state()
+    state["last_player_message_time"] = t0
+
+    # До 1ч — рано
+    assert reminders.should_remind(state, cfg, now=t0 + 0.5 * HOUR) is False
+    # Через 1ч — 1-е напоминание
+    assert reminders.should_remind(state, cfg, now=t0 + 1.0 * HOUR) is True
+    reminders.register_sent(state, now=t0 + 1.0 * HOUR)
+    assert state["reminder_consecutive_count"] == 1
+
+    # Через 5ч после 1-го (нужно 6ч) — рано
+    assert reminders.should_remind(state, cfg, now=t0 + 6.0 * HOUR) is False
+    # Через 6ч после 1-го — 2-е напоминание
+    assert reminders.should_remind(state, cfg, now=t0 + 7.0 * HOUR) is True
+    reminders.register_sent(state, now=t0 + 7.0 * HOUR)
+    assert state["reminder_consecutive_count"] == 2
+
+    # Через 20ч после 2-го (нужно 24ч = 1d) — рано
+    assert reminders.should_remind(state, cfg, now=t0 + 27.0 * HOUR) is False
+    # Через 24ч после 2-го — 3-е напоминание
+    assert reminders.should_remind(state, cfg, now=t0 + 31.0 * HOUR) is True
+    reminders.register_sent(state, now=t0 + 31.0 * HOUR)
+    assert state["reminder_consecutive_count"] == 3
+
+    # Даже спустя 5 дней (и после смены суток!) — AFK
+    assert reminders.should_remind(state, cfg, now=t0 + 150.0 * HOUR) is False
+
+    # Новое сообщение игрока НЕ снимает AFK
+    reminders.record_activity(state, is_staff_author=False)
+    assert state["reminder_consecutive_count"] == 3
+    assert reminders.should_remind(state, cfg, now=time.time() + 48 * HOUR) is False
+
+    # Ответ персонала сбрасывает AFK и счётчик
+    reminders.record_activity(state, is_staff_author=True)
+    assert state["reminder_consecutive_count"] == 0
+    assert state["last_reminder_time"] == 0.0
+
+    # Новый вопрос игрока запускает цикл заново
+    t_new = time.time() + 10
+    state["last_player_message_time"] = t_new
+    assert reminders.should_remind(state, cfg, now=t_new + 1.1 * HOUR) is True
+
+
+def test_stop_bot_disabled_does_not_disable_reminders():
+    """/stop отключает ответы AI, но не глушит напоминания персоналу."""
+    cfg = make_config(schedule=["1h", "6h", "1d"], max_consecutive=3)
+    state = waiting_state(2.0)
+    state["bot_disabled"] = True
+    assert reminders.should_remind(state, cfg) is True

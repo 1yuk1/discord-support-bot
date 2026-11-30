@@ -140,6 +140,8 @@ KNOWN_OPTIONAL_VARS = (
     "EMBEDDING_MODEL",
     "USE_PROXY",
     "BOT_AUTO_UPDATE",
+    "REMINDER_SCHEDULE",
+    "REMINDER_MAX_CONSECUTIVE",
     "REMINDER_QUIET_HOURS_TIMEZONE",
     "REMINDER_QUIET_HOURS_START",
     "REMINDER_QUIET_HOURS_END",
@@ -149,6 +151,10 @@ KNOWN_OPTIONAL_VARS = (
     "MENTION_TIMEOUT_DURATIONS",
     "MENTION_ESCALATION_RESET_DAYS",
     "MENTION_TIMEOUT_REASON",
+    "SERVER_API_ENABLED",
+    "SERVER_API_URL",
+    "SERVER_API_KEY",
+    "SERVER_API_USE_PROXY",
 )
 
 
@@ -221,7 +227,9 @@ search_top_k = {integer("SEARCH_TOP_K", 2)}
 request_timeout_seconds = {integer("AI_REQUEST_TIMEOUT_SECONDS", 90)}
 max_concurrent_requests = {integer("AI_MAX_CONCURRENT_REQUESTS", 2)}
 temperature = {number("AI_TEMPERATURE", 0.3)}
-max_tokens = {integer("AI_MAX_TOKENS", 4096)}
+max_tokens = {integer("AI_MAX_TOKENS", 1024)}
+image_max_per_request = {integer("IMAGE_MAX_PER_REQUEST", 2)}
+image_detail = {quote(env("IMAGE_DETAIL", "auto"))}
 circuit_breaker_cooldown_seconds = {integer("CIRCUIT_BREAKER_COOLDOWN_SECONDS", 600)}
 circuit_breaker_threshold = {integer("CIRCUIT_BREAKER_THRESHOLD", 3)}
 
@@ -232,6 +240,7 @@ api_url = {quote(env("OPENROUTER_API_URL", "https://openrouter.ai/api/v1"))}
 site_url = {quote(env("OPENROUTER_SITE_URL"))}
 app_name = {quote(env("OPENROUTER_APP_NAME", "SinusSMP Support Bot"))}
 use_proxy = {boolean("OPENROUTER_USE_PROXY", True)}
+reasoning_effort = {quote(env("OPENROUTER_REASONING_EFFORT", "low"))}
 
 [ai.fallback]
 # Резервный OpenAI-совместимый провайдер. При ошибке OpenRouter бот повторит
@@ -272,7 +281,7 @@ file = "data/incidents.md"
 
 [knowledge]
 collection_name = {quote(env("CHROMA_COLLECTION_NAME", "sinussmp_support"))}
-distance_threshold = {number("CHROMA_DISTANCE_THRESHOLD", 0.40)}
+distance_threshold = {number("CHROMA_DISTANCE_THRESHOLD", 0.25)}
 hybrid_search = {boolean("ENABLE_HYBRID_SEARCH", True)}
 strict_embedding_check = {boolean("STRICT_EMBEDDING_CHECK", True)}
 
@@ -314,10 +323,13 @@ ping_role_ids = {id_list("REMINDER_PING_ROLE_IDS")}
 idle_hours = {number("REMINDER_IDLE_HOURS", 1.0)}
 repeat_hours = {number("REMINDER_REPEAT_HOURS", 6.0)}
 max_per_day = {integer("REMINDER_MAX_PER_DAY", 3)}
+max_consecutive = {integer("REMINDER_MAX_CONSECUTIVE", 3)}
+# Расписание интервалов между напоминаниями (1-е, 2-е, 3-е). После max_consecutive — AFK до ответа персонала.
+schedule = {str_list("REMINDER_SCHEDULE", ["1h", "6h", "1d"])}
 check_interval_minutes = {integer("REMINDER_CHECK_INTERVAL_MINUTES", 10)}
 excluded_category_ids = {id_list("REMINDER_EXCLUDED_CATEGORY_IDS")}
-# llm — текст пишет модель под конкретный тикет; static — фраза из phrases.
-message_mode = {quote(env("REMINDER_MESSAGE_MODE", "llm"))}
+# static — заготовленная фраза (0 токенов); llm — текст пишет модель под тикет.
+message_mode = {quote(env("REMINDER_MESSAGE_MODE", "static"))}
 quiet_hours_timezone = {quote(env("REMINDER_QUIET_HOURS_TIMEZONE", "Europe/Moscow"))}
 quiet_hours_start = {quote(env("REMINDER_QUIET_HOURS_START", "23:00"))}
 quiet_hours_end = {quote(env("REMINDER_QUIET_HOURS_END", "09:00"))}
@@ -347,6 +359,14 @@ max_version = {quote(env("SERVER_MAX_VERSION", "1.21.10"))}
 recommended_version = {quote(env("SERVER_RECOMMENDED_VERSION", "1.21.10"))}
 site_url = {quote(env("SERVER_SITE_URL", "https://sinussmp.com"))}
 boosty_url = {quote(env("SERVER_BOOSTY_URL", "https://boosty.to/ingrog"))}
+
+[server_api]
+# Внутренний read-only HTTP API сервера (по умолчанию выключен до подключения эндпоинтов).
+enabled = {boolean("SERVER_API_ENABLED", False)}
+url = {quote(env("SERVER_API_URL"))}
+api_key = {quote(env("SERVER_API_KEY"))}
+use_proxy = {boolean("SERVER_API_USE_PROXY", False)}
+timeout_seconds = 5.0
 
 [state]
 snapshot_file = "logs/conversation_state.json"

@@ -1,4 +1,4 @@
-"""Модуль сбора метрик и учёта расхода токенов AI."""
+"""Модуль сбора метрик и учёта расхода токенов AI (с хранением в SQLite и авто-миграцией JSON)."""
 
 from datetime import datetime, timezone
 import json
@@ -7,13 +7,28 @@ import threading
 import time
 
 from bot import settings
-from bot.logging_setup import log_exception, logger
+from bot.logging_setup import log_exception
+from bot.storage import get_storage
+
+
+def _empty_metrics_dict() -> dict:
+    return {
+        "total_requests": 0,
+        "total_prompt_tokens": 0,
+        "total_completion_tokens": 0,
+        "total_tokens": 0,
+        "by_provider": {},
+        "by_model": {},
+        "by_task": {},
+        "daily": {},
+    }
 
 
 class TokenMetricsTracker:
     """Учёт и агрегация расхода токенов AI."""
 
     def __init__(self, filepath: str | Path | None = None) -> None:
+        self._use_sqlite = filepath is None
         if filepath is None:
             self._path = Path(settings.DATA_DIR) / "metrics.json"
         else:
@@ -22,24 +37,24 @@ class TokenMetricsTracker:
         self._lock = threading.Lock()
         self._last_save_time: float = 0.0
         self._dirty: bool = False
-        self._data: dict = {
-            "total_requests": 0,
-            "total_prompt_tokens": 0,
-            "total_completion_tokens": 0,
-            "total_tokens": 0,
-            "by_provider": {},
-            "by_model": {},
-            "by_task": {},
-            "daily": {},
-        }
+        self._data: dict = _empty_metrics_dict()
         self.load()
 
     def _today_key(self) -> str:
         return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     def load(self) -> None:
-        """Загружает сохраненные метрики с диска."""
+        """Загружает сохранённые метрики из SQLite (или явно переданного файла в тестах)."""
         with self._lock:
+            if self._use_sqlite:
+                try:
+                    loaded = get_storage().migrate_legacy_metrics(self._path)
+                    if isinstance(loaded, dict):
+                        self._data = loaded
+                except Exception as exc:
+                    log_exception("Не удалось загрузить метрики токенов из SQLite", exc)
+                return
+
             if not self._path.exists():
                 return
             try:
@@ -51,7 +66,7 @@ class TokenMetricsTracker:
                 log_exception("Не удалось загрузить метрики токенов", exc)
 
     def save(self, force: bool = False) -> None:
-        """Сохраняет метрики на диск с дебаунсом."""
+        """Сохраняет метрики с дебаунсом в SQLite (или в локальный файл для изолированных тестов)."""
         with self._lock:
             if not self._dirty and not force:
                 return
@@ -61,13 +76,16 @@ class TokenMetricsTracker:
                 return
 
             try:
-                self._path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_file = self._path.with_suffix(".tmp")
-                tmp_file.write_text(
-                    json.dumps(self._data, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
-                tmp_file.replace(self._path)
+                if self._use_sqlite:
+                    get_storage().set_kv("token_metrics", self._data)
+                else:
+                    self._path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_file = self._path.with_suffix(".tmp")
+                    tmp_file.write_text(
+                        json.dumps(self._data, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                    tmp_file.replace(self._path)
                 self._dirty = False
                 self._last_save_time = now
             except Exception as exc:
@@ -99,52 +117,62 @@ class TokenMetricsTracker:
         task_name = str(task or "general").lower()
 
         with self._lock:
-            # Общие тоталы
             self._data["total_requests"] = int(self._data.get("total_requests", 0)) + 1
             self._data["total_prompt_tokens"] = int(self._data.get("total_prompt_tokens", 0)) + prompt_tokens
             self._data["total_completion_tokens"] = int(self._data.get("total_completion_tokens", 0)) + completion_tokens
             self._data["total_tokens"] = int(self._data.get("total_tokens", 0)) + total_tokens
 
-            # По провайдерам
             by_provider = self._data.setdefault("by_provider", {})
-            p_entry = by_provider.setdefault(provider_name, {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+            p_entry = by_provider.setdefault(
+                provider_name,
+                {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            )
             p_entry["requests"] += 1
             p_entry["prompt_tokens"] += prompt_tokens
             p_entry["completion_tokens"] += completion_tokens
             p_entry["total_tokens"] += total_tokens
 
-            # По моделям
             by_model = self._data.setdefault("by_model", {})
-            m_entry = by_model.setdefault(model_name, {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+            m_entry = by_model.setdefault(
+                model_name,
+                {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            )
             m_entry["requests"] += 1
             m_entry["prompt_tokens"] += prompt_tokens
             m_entry["completion_tokens"] += completion_tokens
             m_entry["total_tokens"] += total_tokens
 
-            # По типу задачи
             by_task = self._data.setdefault("by_task", {})
-            t_entry = by_task.setdefault(task_name, {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+            t_entry = by_task.setdefault(
+                task_name,
+                {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            )
             t_entry["requests"] += 1
             t_entry["prompt_tokens"] += prompt_tokens
             t_entry["completion_tokens"] += completion_tokens
             t_entry["total_tokens"] += total_tokens
 
-            # По дням
             daily = self._data.setdefault("daily", {})
-            d_entry = daily.setdefault(today, {
-                "requests": 0,
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
-                "by_model": {},
-            })
+            d_entry = daily.setdefault(
+                today,
+                {
+                    "requests": 0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "by_model": {},
+                },
+            )
             d_entry["requests"] += 1
             d_entry["prompt_tokens"] += prompt_tokens
             d_entry["completion_tokens"] += completion_tokens
             d_entry["total_tokens"] += total_tokens
 
             d_model = d_entry.setdefault("by_model", {})
-            dm_entry = d_model.setdefault(model_name, {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+            dm_entry = d_model.setdefault(
+                model_name,
+                {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            )
             dm_entry["requests"] += 1
             dm_entry["prompt_tokens"] += prompt_tokens
             dm_entry["completion_tokens"] += completion_tokens
@@ -160,7 +188,7 @@ class TokenMetricsTracker:
             return json.loads(json.dumps(self._data))
 
     def format_report(self) -> str:
-        """Форматирует отчет по использованию токенов для Discord."""
+        """Форматирует отчёт по использованию токенов для Discord."""
         summary = self.get_summary()
         today = self._today_key()
         today_data = summary.get("daily", {}).get(today, {})
@@ -185,7 +213,9 @@ class TokenMetricsTracker:
         if by_model:
             lines.append("")
             lines.append("🤖 **Расход по моделям:**")
-            for model_name, m_data in sorted(by_model.items(), key=lambda x: x[1].get("total_tokens", 0), reverse=True):
+            for model_name, m_data in sorted(
+                by_model.items(), key=lambda x: x[1].get("total_tokens", 0), reverse=True
+            ):
                 lines.append(
                     f"  • `{model_name}`: `{m_data.get('total_tokens', 0):,}` токенов ({m_data.get('requests', 0)} запр.)"
                 )
@@ -200,7 +230,9 @@ class TokenMetricsTracker:
             }
             lines.append("")
             lines.append("🎯 **Расход по задачам:**")
-            for task_key, t_data in sorted(by_task.items(), key=lambda x: x[1].get("total_tokens", 0), reverse=True):
+            for task_key, t_data in sorted(
+                by_task.items(), key=lambda x: x[1].get("total_tokens", 0), reverse=True
+            ):
                 title = task_names_ru.get(task_key, task_key)
                 lines.append(
                     f"  • {title}: `{t_data.get('total_tokens', 0):,}` токенов ({t_data.get('requests', 0)} запр.)"

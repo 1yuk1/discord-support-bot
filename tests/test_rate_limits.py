@@ -57,6 +57,12 @@ def test_repeat_after_other_message_still_caught(state):
     assert is_duplicate_message(state, "донат не пришёл")
 
 
+def test_old_message_in_recent_window_not_blocked_forever(state):
+    """Старое сообщение (спустя минуты) не должно блокироваться навсегда."""
+    state["recent_normalized"].append((time.time() - 600, "не помогло"))
+    assert not is_duplicate_message(state, "не помогло")
+
+
 def test_empty_message_not_duplicate(state):
     assert not is_duplicate_message(state, "")
     assert not is_duplicate_message(state, "   ")

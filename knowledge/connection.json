@@ -54,14 +54,10 @@
       "какая версия майнкрафта",
       "какой адрес сервера",
       "play.sinussmp",
-      "sinussmp",
       "как зайти на синус",
       "как играть на сервере",
       "ip сервера",
-      "адрес сервера",
-      "bedrock",
-      "бедрок",
-      "с телефона"
+      "адрес сервера"
     ],
     "category": "connection",
     "priority": "low",
@@ -105,13 +101,13 @@
     "for_llm": {
       "problem": "Игрок спрашивает, можно ли играть с Bedrock Edition",
       "diagnostics": [],
-      "quick_answer": "Да, Bedrock Edition поддерживается. Адрес: play.sinussmp.ru (РФ) или play.sinussmp.com (другие страны).",
-      "full_solution": "На сервере поддерживается Bedrock Edition Minecraft (телефон, консоли, Windows Bedrock). Для подключения используйте play.sinussmp.ru или play.sinussmp.com. Учтите: часть функций Java (например, Plasmo Voice) на Bedrock недоступна.",
+      "quick_answer": "Да, Bedrock Edition поддерживается (play.sinussmp.ru для РФ, play.sinussmp.com для других стран, порт 19132). ВАЖНО: нельзя заходить с Java и Bedrock под одним ником — потеряете прогресс и донат.",
+      "full_solution": "На сервере поддерживается Bedrock Edition (телефон, консоли, Windows Bedrock), порт по умолчанию 19132. Адрес: play.sinussmp.ru (РФ) или play.sinussmp.com (другие страны). Голосовой чат Plasmo Voice на Bedrock не работает. Если после свежего обновления Minecraft Bedrock пишет «сервер не обновил версию» — нужно дождаться обновления поддержки на сервере. КРИТИЧЕСКИ ВАЖНО: игра на одном нике с Java и Bedrock невозможна (у них разные UUID) — вход с другого издания под тем же ником приводит к необратимой потере прогресса, привилегий, титулов и ключей; переноса между Bedrock и Java нет.",
       "steps": [
-        "1. Подтвердите: Bedrock поддерживается",
-        "2. Адрес: play.sinussmp.ru (Россия) или play.sinussmp.com (Европа и другие страны)",
-        "3. При проблемах с входом — уточните устройство и точный текст ошибки",
-        "4. Голосовой чат Plasmo Voice на Bedrock не работает"
+        "1. Подтвердите поддержку Bedrock: адрес play.sinussmp.ru (РФ) или play.sinussmp.com (другие страны), порт 19132",
+        "2. Предупредите: используйте разные ники для Java и Bedrock (у них разные UUID, вход с другого издания ломает данные и донат)",
+        "3. Голосовой чат Plasmo Voice на Bedrock не работает",
+        "4. Если пишет «сервер не обновил версию» — ожидайте обновления поддержки новой версии Bedrock"
       ],
       "transfer_to_human": false,
       "immediate_action": "Подтвердить поддержку Bedrock и дать адрес сервера"

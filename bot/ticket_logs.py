@@ -1,17 +1,20 @@
-"""JSON-логи тикетов: запись, архивация в zip, safety-net для брошенных файлов.
+"""Журналирование тикетов: дублирование в SQLite + атомарные JSON для выгрузки в zip-архивы.
 
-Каждый тикет — отдельный файл logs/active/ticket-<channel_id>.json. При удалении
-канала лог переезжает в zip-архив внутри logs/archives/<категория>/.
+Каждый открытый тикет пишется в SQLite (таблица ticket_entries) и синхронизируется
+с logs/active/ticket-<channel_id>.json через атомарную замену .tmp-файла.
+При удалении канала лог привычно переезжает в zip-архив logs/archives/<категория>/,
+а временные записи закрытого тикета очищаются из SQLite.
 """
 
+from datetime import datetime
 import json
+from pathlib import Path
 import time
 import zipfile
-from datetime import datetime
-from pathlib import Path
 
 from bot import settings
 from bot.logging_setup import log_exception, logger
+from bot.storage import get_storage
 from bot.text_utils import sanitize_filename_part
 
 _ACTIVE_LOG_GLOB = "ticket-*.json"
@@ -41,28 +44,37 @@ def resolve_category(channel_name: str) -> str:
 
 def load_log(channel) -> list[dict]:
     path = get_log_path(channel)
-    if not path.exists():
-        return []
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, list) else []
-    except (OSError, json.JSONDecodeError) as exc:
-        log_exception(
-            "Не удалось прочитать лог тикета",
-            exc,
-            channel_id=getattr(channel, "id", "unknown"),
-            file=str(path),
-        )
-        return []
+    if path.exists():
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, list) else []
+        except (OSError, json.JSONDecodeError) as exc:
+            log_exception(
+                "Не удалось прочитать лог тикета",
+                exc,
+                channel_id=getattr(channel, "id", "unknown"),
+                file=str(path),
+            )
+            return []
+
+    channel_id = getattr(channel, "id", None)
+    if isinstance(channel_id, int):
+        try:
+            return get_storage().load_ticket_entries(channel_id)
+        except Exception:
+            return []
+    return []
 
 
 def save_log(channel, log_data: list[dict]) -> None:
     path = get_log_path(channel)
+    tmp_path = path.with_suffix(".json.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(log_data, f, ensure_ascii=False, indent=2)
+        tmp_path.replace(path)
     except OSError as exc:
         log_exception(
             "Не удалось сохранить лог тикета",
@@ -82,7 +94,7 @@ def append_entry(
     transfer_reason: str | None = None,
     image_urls: list[str] | None = None,
 ) -> None:
-    """Добавляет запись в лог тикета."""
+    """Добавляет запись в SQLite и в активный файл тикета (для последующей zip-архивации)."""
     entry = {
         "timestamp": datetime.now().isoformat(),
         "channel_id": str(getattr(channel, "id", "unknown")),
@@ -102,14 +114,16 @@ def append_entry(
     log_data.append(entry)
     save_log(channel, log_data)
 
+    try:
+        default_active = (Path(settings.LOGS_PATH) / "active").resolve()
+        if Path(settings.LOG_ACTIVE_DIR).resolve() == default_active:
+            get_storage().append_ticket_entry(entry)
+    except Exception as exc:
+        log_exception("Не удалось записать событие тикета в SQLite", exc)
+
 
 def _channel_name_from_log(log_path: Path) -> str:
-    """Достаёт имя канала из содержимого лога.
-
-    Нужно для safety-net: имя файла содержит только channel_id, а категория
-    определяется по имени канала. Раньше все брошенные логи складывались
-    в "other" независимо от темы тикета.
-    """
+    """Достаёт имя канала из содержимого лога для корректной категории при safety-net архивации."""
     try:
         with open(log_path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -143,7 +157,6 @@ def _move_log_into_archive(log_path: Path, category: str, date_key: str) -> Path
     try:
         arcname = log_path.name
         with zipfile.ZipFile(archive_path, "a", zipfile.ZIP_DEFLATED) as archive:
-            # Повторное имя создало бы дубликат записи внутри zip.
             if arcname in archive.namelist():
                 arcname = f"{log_path.stem}-{int(time.time())}.json"
             archive.write(log_path, arcname=arcname)
@@ -160,11 +173,18 @@ def _move_log_into_archive(log_path: Path, category: str, date_key: str) -> Path
 
 
 def archive_closed_ticket(channel) -> None:
-    """Архивирует лог закрытого тикета. Вызывается при удалении канала."""
+    """Архивирует лог закрытого тикета при удалении канала."""
     if not settings.LOG_ARCHIVE_ENABLED:
         return
 
+    channel_id = getattr(channel, "id", None)
     log_path = get_log_path(channel)
+    if not log_path.exists() and isinstance(channel_id, int):
+        # Страховка: если JSON-файл отсутствовал, но записи есть в SQLite — материализуем перед упаковкой
+        entries = load_log(channel)
+        if entries:
+            save_log(channel, entries)
+
     if not log_path.exists():
         return
 
@@ -174,6 +194,13 @@ def archive_closed_ticket(channel) -> None:
 
     archive_path = _move_log_into_archive(log_path, category, date_key)
     if archive_path:
+        if isinstance(channel_id, int):
+            try:
+                default_active = (Path(settings.LOGS_PATH) / "active").resolve()
+                if Path(settings.LOG_ACTIVE_DIR).resolve() == default_active:
+                    get_storage().delete_ticket_entries(channel_id)
+            except Exception:
+                pass
         logger.info(
             "Тикет заархивирован | channel_id=%s | category=%s | archive=%s",
             getattr(channel, "id", "unknown"),
@@ -208,6 +235,14 @@ def archive_orphaned_logs() -> None:
         )
         if _move_log_into_archive(log_path, category, date_key):
             archived += 1
+            stem_id = log_path.stem.replace("ticket-", "")
+            if stem_id.isdigit():
+                try:
+                    default_active = (Path(settings.LOGS_PATH) / "active").resolve()
+                    if Path(settings.LOG_ACTIVE_DIR).resolve() == default_active:
+                        get_storage().delete_ticket_entries(int(stem_id))
+                except Exception:
+                    pass
             logger.info(
                 "Safety-net архивирование | file=%s | category=%s",
                 log_path.name,

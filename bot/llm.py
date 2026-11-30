@@ -1,19 +1,37 @@
-"""Работа с LLM через OpenRouter и резервный OpenAI-совместимый провайдер."""
+"""Работа с LLM через OpenRouter и резервный OpenAI-совместимый провайдер.
 
+Поддерживает:
+- нативный асинхронный стек (`AsyncOpenAI` + `httpx.AsyncClient(proxy=resolved_proxy)` напрямую
+  без `HTTPTransport`, сохраняя полную совместимость с SOCKS5/SOCKS5H/HTTP прокси);
+- неблокирующее скачивание и умное сжатие скриншотов через `bot.images`;
+- синхронный фасад (`generate_answer`, `compose_reminder`, `summarize_ticket`) для обратной
+  совместимости с существующими тестами и CLI-вызовами.
+"""
+
+from __future__ import annotations
+
+import asyncio
 import base64
 from dataclasses import dataclass, field
-import mimetypes
+import inspect
 import random
+import threading
 import time
 
 import httpx
 
-from bot import incidents, settings
+from bot import incidents, proxy, settings
 from bot.escalation import TRANSFER_ANSWER
-from bot.filters import IMAGE_ONLY_PLACEHOLDER, is_short_clarification
+from bot.filters import (
+    IMAGE_ONLY_PLACEHOLDER,
+    extract_ticket_problem_text,
+    is_short_clarification,
+)
+from bot.images import optimize_image_bytes
+from bot.intake import needs_history_context, parse_ticket_message
 from bot.logging_setup import log_exception, logger
+from bot.metrics import metrics
 from bot.prompt import prompts
-from bot import proxy
 from bot.proxy import build_proxy_url, get_active_proxy, normalize_proxy_url
 from bot.rag import KnowledgeIndex
 
@@ -29,9 +47,12 @@ IMAGE_LOAD_FAILED = (
     "или опишите проблему текстом."
 )
 
+# Допускаем скачивание исходных мобильных фото до 20 МБ, чтобы Pillow ужимал их до <500 КБ.
+_MAX_RAW_DOWNLOAD_BYTES = 20 * 1024 * 1024
+
 
 class ModelRegistry:
-    """Текущая модель. Меняется командой !model без рестарта."""
+    """Текущая модель. Меняется командой !model / /model без рестарта."""
 
     def __init__(self, model: str) -> None:
         self._model = model
@@ -49,77 +70,18 @@ models = ModelRegistry(settings.OPENROUTER_MODEL)
 fallback_models = ModelRegistry(settings.FALLBACK_AI_MODEL)
 
 
-@dataclass
-class LlmProvider:
-    """OpenAI-совместимый провайдер и его независимая модель."""
-
-    name: str
-    client: object
-    model_registry: ModelRegistry
-    circuit_open_until: float = 0.0
-    failure_count: int = 0
-    # Настройки для динамического пересоздания клиента при смене прокси
-    api_key: str = ""
-    api_url: str = ""
-    headers: dict[str, str] = field(default_factory=dict)
-    use_proxy: bool = False
-    timeout_seconds: float = 90.0
-    current_proxy: str | None = None
-
-    def get_client(self, force_refresh_proxy: bool = False):
-        """Возвращает клиент, обновляя прокси при необходимости."""
-        if not self.use_proxy or not self.api_key:
-            return self.client
-
-        active_proxy = proxy.proxy_pool.get_next_proxy()
-        if force_refresh_proxy or self.current_proxy != active_proxy:
-            self.current_proxy = active_proxy
-            self.client = _create_openai_client(
-                self.api_key,
-                self.api_url,
-                self.headers,
-                use_proxy=bool(active_proxy),
-                timeout_seconds=self.timeout_seconds,
-                proxy_url=active_proxy,
-            )
-        return self.client
-
-
-def _is_retryable_error(exc: Exception) -> bool:
-    """Определяет, является ли ошибка временной (timeout, 429, 5xx, network).
-    
-    Не повторяет постоянные ошибки (400 Bad Request, 401 Unauthorized, 403 Forbidden, 404 Not Found).
-    """
-    status_code = getattr(exc, "status_code", None)
-    if status_code is not None:
-        if status_code in (400, 401, 403, 404):
-            return False
-        if status_code == 429 or status_code >= 500:
-            return True
-
-    text = str(exc).lower()
-    for fatal in ("400", "401", "403", "404", "unauthorized", "invalid_api_key", "invalid api key", "authentication"):
-        if fatal in text:
-            return False
-
-    # Временные сетевые ошибки и таймауты
-    retryable_patterns = (
-        "timeout", "timed out", "429", "rate limit", "rate_limit",
-        "500", "502", "503", "504", "server error", "internal error",
-        "connection", "network", "pool", "econnreset", "socket", "closed", "proxy",
+def _build_httpx_timeout(timeout_seconds: float) -> httpx.Timeout:
+    connect_timeout = min(10.0, max(2.0, timeout_seconds * 0.2))
+    pool_timeout = min(5.0, max(2.0, timeout_seconds * 0.1))
+    read_timeout = max(timeout_seconds, 5.0)
+    write_timeout = min(15.0, max(5.0, timeout_seconds * 0.3))
+    return httpx.Timeout(
+        timeout=timeout_seconds,
+        connect=connect_timeout,
+        read=read_timeout,
+        write=write_timeout,
+        pool=pool_timeout,
     )
-    return any(p in text for p in retryable_patterns) or isinstance(
-        exc, (httpx.TimeoutException, httpx.NetworkError, httpx.HTTPStatusError)
-    )
-
-
-def _is_proxy_or_network_error(exc: Exception) -> bool:
-    """Определяет, связан ли сбой с сетевым транспортом или прокси."""
-    if isinstance(exc, (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError)):
-        return True
-    text = str(exc).lower()
-    patterns = ("proxy", "connect", "connection", "socket", "econnreset", "timed out", "timeout", "refused")
-    return any(p in text for p in patterns)
 
 
 def _create_openai_client(
@@ -130,32 +92,15 @@ def _create_openai_client(
     timeout_seconds: float,
     proxy_url: str | None = None,
 ):
-    """Создаёт OpenAI-совместимый клиент с тонкой настройкой таймаутов (connect/read/write/pool)."""
+    """Создаёт синхронный OpenAI-клиент с прямым httpx.Client(proxy=...) без HTTPTransport."""
     from openai import OpenAI
 
-    connect_timeout = min(10.0, max(2.0, timeout_seconds * 0.2))
-    pool_timeout = min(5.0, max(2.0, timeout_seconds * 0.1))
-    read_timeout = max(timeout_seconds, 5.0)
-    write_timeout = min(15.0, max(5.0, timeout_seconds * 0.3))
-
-    httpx_timeout = httpx.Timeout(
-        timeout=timeout_seconds,
-        connect=connect_timeout,
-        read=read_timeout,
-        write=write_timeout,
-        pool=pool_timeout,
-    )
-
+    httpx_timeout = _build_httpx_timeout(timeout_seconds)
     resolved_proxy = proxy_url if proxy_url is not None else (build_proxy_url() if use_proxy else None)
     if use_proxy and resolved_proxy:
-        http_client = httpx.Client(
-            proxy=resolved_proxy,
-            timeout=httpx_timeout,
-        )
+        http_client = httpx.Client(proxy=resolved_proxy, timeout=httpx_timeout)
     else:
-        http_client = httpx.Client(
-            timeout=httpx_timeout,
-        )
+        http_client = httpx.Client(timeout=httpx_timeout)
 
     return OpenAI(
         api_key=api_key,
@@ -164,6 +109,182 @@ def _create_openai_client(
         http_client=http_client,
         max_retries=0,
     )
+
+
+def _create_async_openai_client(
+    api_key: str,
+    api_url: str,
+    headers: dict[str, str],
+    use_proxy: bool,
+    timeout_seconds: float,
+    proxy_url: str | None = None,
+):
+    """Создаёт нативный AsyncOpenAI-клиент с прямым httpx.AsyncClient(proxy=...) без HTTPTransport."""
+    from openai import AsyncOpenAI
+
+    httpx_timeout = _build_httpx_timeout(timeout_seconds)
+    resolved_proxy = proxy_url if proxy_url is not None else (build_proxy_url() if use_proxy else None)
+    if use_proxy and resolved_proxy:
+        http_client = httpx.AsyncClient(proxy=resolved_proxy, timeout=httpx_timeout)
+    else:
+        http_client = httpx.AsyncClient(timeout=httpx_timeout)
+
+    return AsyncOpenAI(
+        api_key=api_key,
+        base_url=api_url,
+        default_headers=headers,
+        http_client=http_client,
+        max_retries=0,
+    )
+
+
+@dataclass
+class LlmProvider:
+    """OpenAI-совместимый провайдер и его пулы синхронных/асинхронных клиентов."""
+
+    name: str
+    client: object
+    model_registry: ModelRegistry
+    circuit_open_until: float = 0.0
+    failure_count: int = 0
+    api_key: str = ""
+    api_url: str = ""
+    headers: dict[str, str] = field(default_factory=dict)
+    use_proxy: bool = False
+    timeout_seconds: float = 90.0
+    current_proxy: str | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+    _clients_by_proxy: dict[str | None, object] = field(default_factory=dict, repr=False, compare=False)
+    _async_clients_by_proxy: dict[str | None, object] = field(default_factory=dict, repr=False, compare=False)
+
+    def get_client(self, force_refresh_proxy: bool = False):
+        """Потокобезопасно возвращает синхронный клиент, кэшируя его по адресу прокси."""
+        if not self.use_proxy or not self.api_key:
+            return self.client
+
+        with self._lock:
+            active_proxy = proxy.proxy_pool.get_next_proxy()
+            if (
+                self.current_proxy is not None
+                and self.current_proxy not in self._clients_by_proxy
+                and self.client is not None
+            ):
+                self._clients_by_proxy[self.current_proxy] = self.client
+
+            if not force_refresh_proxy and active_proxy in self._clients_by_proxy:
+                self.current_proxy = active_proxy
+                self.client = self._clients_by_proxy[active_proxy]
+                return self.client
+
+            new_client = _create_openai_client(
+                self.api_key,
+                self.api_url,
+                self.headers,
+                use_proxy=bool(active_proxy),
+                timeout_seconds=self.timeout_seconds,
+                proxy_url=active_proxy,
+            )
+            self._clients_by_proxy[active_proxy] = new_client
+            self.current_proxy = active_proxy
+            self.client = new_client
+            return self.client
+
+    def get_async_client(self, force_refresh_proxy: bool = False):
+        """Возвращает нативный AsyncOpenAI клиент (или тестовую заглушку, если api_key пуст)."""
+        if not self.api_key:
+            return self.client
+
+        with self._lock:
+            active_proxy = proxy.proxy_pool.get_next_proxy() if self.use_proxy else None
+            if not force_refresh_proxy and active_proxy in self._async_clients_by_proxy:
+                self.current_proxy = active_proxy
+                return self._async_clients_by_proxy[active_proxy]
+
+            new_client = _create_async_openai_client(
+                self.api_key,
+                self.api_url,
+                self.headers,
+                use_proxy=bool(self.use_proxy and active_proxy),
+                timeout_seconds=self.timeout_seconds,
+                proxy_url=active_proxy,
+            )
+            self._async_clients_by_proxy[active_proxy] = new_client
+            self.current_proxy = active_proxy
+            return new_client
+
+    async def aclose(self) -> None:
+        """Корректно закрывает все HTTP-клиенты провайдера при остановке бота."""
+        with self._lock:
+            async_clients = list(self._async_clients_by_proxy.values())
+            sync_clients = list(self._clients_by_proxy.values())
+            if self.client is not None and self.client not in sync_clients:
+                sync_clients.append(self.client)
+            self._async_clients_by_proxy.clear()
+            self._clients_by_proxy.clear()
+
+        for aclient in async_clients:
+            close_fn = getattr(aclient, "close", None)
+            if callable(close_fn):
+                try:
+                    res = close_fn()
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    pass
+
+        for sclient in sync_clients:
+            close_fn = getattr(sclient, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+
+def _is_retryable_error(exc: Exception) -> bool:
+    """Определяет, является ли ошибка временной (timeout, 429, 5xx, network)."""
+    status_code = getattr(exc, "status_code", None)
+    if status_code is not None:
+        if status_code in (400, 401, 402, 403, 404):
+            return False
+        if status_code == 429 or status_code >= 500:
+            return True
+
+    text = str(exc).lower()
+    for fatal in (
+        "400", "401", "402", "403", "404",
+        "unauthorized", "invalid_api_key", "invalid api key", "authentication",
+        "insufficient", "payment required", "unknown model", "invalid_request_error",
+    ):
+        if fatal in text:
+            return False
+
+    retryable_patterns = (
+        "timeout", "timed out", "429", "rate limit", "rate_limit",
+        "500", "502", "503", "504", "server error", "internal error",
+        "connection", "network", "pool", "econnreset", "socket", "closed", "proxy",
+        "пустой ответ", "empty response",
+    )
+    return any(p in text for p in retryable_patterns) or isinstance(
+        exc, (httpx.TimeoutException, httpx.NetworkError, httpx.HTTPStatusError)
+    )
+
+
+def _is_schema_unsupported_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(
+        marker in text
+        for marker in ("response_format", "json_schema", "structured", "require_parameters")
+    )
+
+
+def _is_proxy_or_network_error(exc: Exception) -> bool:
+    """Определяет, связан ли сбой с сетевым транспортом или прокси."""
+    if isinstance(exc, (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError)):
+        return True
+    text = str(exc).lower()
+    patterns = ("proxy", "connect", "connection", "socket", "econnreset", "timed out", "timeout", "refused")
+    return any(p in text for p in patterns)
 
 
 def create_providers() -> list[LlmProvider]:
@@ -252,21 +373,51 @@ def create_providers() -> list[LlmProvider]:
     return providers
 
 
-
 def create_client():
     """Совместимость для внешнего кода, которому нужен только основной клиент."""
     return create_providers()[0].client
 
 
+def _encode_image_part(raw_bytes: bytes, content_type: str, detail: str, url_label: str) -> dict | None:
+    raw_cap = max(settings.IMAGE_MAX_BYTES, _MAX_RAW_DOWNLOAD_BYTES)
+    if len(raw_bytes) > raw_cap:
+        logger.warning(
+            "Скриншот пропущен: исходный размер %s байт больше верхнего порога %s | url=%s",
+            len(raw_bytes),
+            raw_cap,
+            url_label[:120],
+        )
+        return None
+
+    optimized = optimize_image_bytes(
+        raw_bytes,
+        content_type=content_type,
+        max_bytes_limit=settings.IMAGE_MAX_BYTES,
+    )
+    if optimized is None:
+        logger.warning("Скриншот пропущен после проверки/сжатия | url=%s", url_label[:120])
+        return None
+
+    final_bytes, final_mime = optimized
+    encoded = base64.b64encode(final_bytes).decode()
+    return {
+        "type": "image_url",
+        "image_url": {
+            "url": f"data:{final_mime};base64,{encoded}",
+            "detail": detail,
+        },
+    }
+
+
 def fetch_images_as_base64(image_urls: list[str]) -> list[dict]:
-    """Скачивает картинки и возвращает content-блоки в формате data URL.
-
-    Слишком большие файлы пропускаются: они бесполезно расходуют токены и
-    могут упереться в лимит запроса OpenRouter.
-    """
+    """Синхронно скачивает и сжимает картинки (для совместимости с sync-вызовами)."""
     content_parts: list[dict] = []
+    max_images = max(int(getattr(settings, "IMAGE_MAX_PER_REQUEST", 2) or 2), 1)
+    detail = str(getattr(settings, "IMAGE_DETAIL", "auto") or "auto").strip().lower()
+    if detail not in ("low", "auto", "high"):
+        detail = "auto"
 
-    for url in image_urls:
+    for url in image_urls[:max_images]:
         use_proxy = bool(settings.USE_PROXY and getattr(settings, "DISCORD_USE_PROXY", False))
         max_attempts = 2 if use_proxy and not proxy.proxy_pool.is_empty else 1
 
@@ -284,21 +435,50 @@ def fetch_images_as_base64(image_urls: list[str]) -> list[dict]:
                 if proxy_url:
                     proxy.proxy_pool.report_success(proxy_url)
 
-                if len(response.content) > settings.IMAGE_MAX_BYTES:
-                    logger.warning(
-                        "Скриншот пропущен: %s байт больше лимита %s | url=%s",
-                        len(response.content),
-                        settings.IMAGE_MAX_BYTES,
-                        url[:120],
-                    )
-                    break
+                mime = (response.headers.get("content-type") or "image/png").split(";")[0].strip()
+                part = _encode_image_part(response.content, mime, detail, url)
+                if part is not None:
+                    content_parts.append(part)
+                break
+            except Exception as exc:
+                if proxy_url:
+                    proxy.proxy_pool.report_failure(proxy_url, exc)
+                if attempt == max_attempts - 1:
+                    log_exception("Не удалось скачать изображение", exc, url=url[:200])
+
+    return content_parts
+
+
+async def fetch_images_as_base64_async(image_urls: list[str]) -> list[dict]:
+    """Асинхронно скачивает картинки через httpx.AsyncClient(proxy=...) и сжимает их в to_thread."""
+    content_parts: list[dict] = []
+    max_images = max(int(getattr(settings, "IMAGE_MAX_PER_REQUEST", 2) or 2), 1)
+    detail = str(getattr(settings, "IMAGE_DETAIL", "auto") or "auto").strip().lower()
+    if detail not in ("low", "auto", "high"):
+        detail = "auto"
+
+    for url in image_urls[:max_images]:
+        use_proxy = bool(settings.USE_PROXY and getattr(settings, "DISCORD_USE_PROXY", False))
+        max_attempts = 2 if use_proxy and not proxy.proxy_pool.is_empty else 1
+
+        for attempt in range(max_attempts):
+            proxy_url = proxy.proxy_pool.get_next_proxy() if use_proxy else None
+            try:
+                async with httpx.AsyncClient(
+                    timeout=settings.IMAGE_DOWNLOAD_TIMEOUT_SECONDS,
+                    follow_redirects=True,
+                    proxy=proxy_url,
+                ) as client:
+                    response = await client.get(url)
+                    response.raise_for_status()
+
+                if proxy_url:
+                    proxy.proxy_pool.report_success(proxy_url)
 
                 mime = (response.headers.get("content-type") or "image/png").split(";")[0].strip()
-                encoded = base64.b64encode(response.content).decode()
-                content_parts.append({
-                    "type": "image_url",
-                    "image_url": {"url": f"data:{mime};base64,{encoded}"},
-                })
+                part = await asyncio.to_thread(_encode_image_part, response.content, mime, detail, url)
+                if part is not None:
+                    content_parts.append(part)
                 break
             except Exception as exc:
                 if proxy_url:
@@ -311,7 +491,7 @@ def fetch_images_as_base64(image_urls: list[str]) -> list[dict]:
 
 def _classify_error(exc: Exception) -> str:
     text = str(exc).lower()
-    if "429" in text or "rate_limit" in text or "rate limit" in text:
+    if "429" in text or "rate_limit" in text or "rate limit" in text or "circuit breaker" in text:
         return ERROR_RATE_LIMIT
     if "timeout" in text:
         return ERROR_TIMEOUT
@@ -320,11 +500,8 @@ def _classify_error(exc: Exception) -> str:
     return ERROR_GENERIC
 
 
-from bot.metrics import metrics
-
-
 class SupportAgent:
-    """Генерация ответов игроку и сводок для администраторов."""
+    """Генерация ответов игроку и сводок для администраторов (async + sync фасад)."""
 
     def __init__(self, client_or_providers, index: KnowledgeIndex) -> None:
         if isinstance(client_or_providers, (list, tuple)):
@@ -332,20 +509,77 @@ class SupportAgent:
         elif isinstance(client_or_providers, LlmProvider):
             self._providers = [client_or_providers]
         else:
-            # Сохраняет совместимость с изолированными тестами и внешними вызовами.
             self._providers = [LlmProvider("openrouter", client_or_providers, models)]
         if not self._providers:
             raise ValueError("Не настроен ни один AI-провайдер")
         self._client = self._providers[0].client
         self._index = index
 
-    def _complete(self, messages: list[dict], temperature: float, max_tokens: int, task: str = "general"):
-        """Запрашивает провайдеров по очереди (OpenRouter -> Fallback) с retry, backoff и circuit breaker."""
+    async def aclose(self) -> None:
+        for provider in self._providers:
+            await provider.aclose()
+
+    def _build_create_kwargs(
+        self,
+        provider: LlmProvider,
+        model: str,
+        messages: list[dict],
+        temperature: float,
+        max_tokens: int,
+        response_format: dict | None = None,
+    ) -> dict:
+        create_kwargs: dict = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        extra_body: dict = {}
+        reasoning_effort = str(
+            getattr(settings, "OPENROUTER_REASONING_EFFORT", "") or ""
+        ).strip().lower()
+        if provider.name == "openrouter" and reasoning_effort in (
+            "none", "minimal", "low", "medium", "high"
+        ):
+            extra_body["reasoning"] = {"effort": reasoning_effort}
+
+        if response_format is not None:
+            create_kwargs["response_format"] = response_format
+            if provider.name == "openrouter":
+                extra_body["provider"] = {"require_parameters": True}
+
+        if extra_body:
+            create_kwargs["extra_body"] = extra_body
+        return create_kwargs
+
+    @staticmethod
+    def _record_provider_success(provider: LlmProvider, model: str, task: str, response) -> None:
+        if getattr(provider, "current_proxy", None):
+            proxy.proxy_pool.report_success(provider.current_proxy)
+
+        usage = getattr(response, "usage", None)
+        p_tok = getattr(usage, "prompt_tokens", 0) if usage else 0
+        c_tok = getattr(usage, "completion_tokens", 0) if usage else 0
+        t_tok = getattr(usage, "total_tokens", 0) if usage else 0
+        if p_tok or c_tok or t_tok:
+            metrics.record_usage(provider.name, model, task, p_tok, c_tok, t_tok)
+
+        provider.failure_count = 0
+        provider.circuit_open_until = 0.0
+
+    def _complete(
+        self,
+        messages: list[dict],
+        temperature: float,
+        max_tokens: int,
+        task: str = "general",
+        response_format: dict | None = None,
+    ):
+        """Синхронный запрос провайдеров (OpenRouter -> Fallback) с retry, backoff и Circuit Breaker."""
         last_error: Exception | None = None
         now = time.time()
 
         for position, provider in enumerate(self._providers):
-            # Проверка Circuit Breaker: если провайдер временно отключен
             if provider.circuit_open_until > now:
                 logger.warning(
                     "Провайдер %s временно отключен Circuit Breaker до %s, пропуск",
@@ -355,58 +589,43 @@ class SupportAgent:
                 continue
 
             model = provider.model_registry.get()
-            max_attempts = 2  # до 2 попыток на провайдер для временных сбоев
+            max_attempts = 2
             base_backoff = 0.5
             client = provider.get_client() if hasattr(provider, "get_client") else provider.client
+            is_retryable = False
 
             for attempt in range(1, max_attempts + 1):
                 try:
-                    response = client.chat.completions.create(
-                        model=model,
-                        messages=messages,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
+                    create_kwargs = self._build_create_kwargs(
+                        provider, model, messages, temperature, max_tokens, response_format
                     )
+                    response = client.chat.completions.create(**create_kwargs)
                     answer = response.choices[0].message.content or ""
                     if not answer.strip():
                         raise ValueError("Провайдер вернул пустой ответ")
 
-                    # Фиксируем успех прокси
-                    if getattr(provider, "current_proxy", None):
-                        proxy.proxy_pool.report_success(provider.current_proxy)
-
-                    # Учёт расхода токенов
-                    usage = getattr(response, "usage", None)
-                    p_tok = getattr(usage, "prompt_tokens", 0) if usage else 0
-                    c_tok = getattr(usage, "completion_tokens", 0) if usage else 0
-                    t_tok = getattr(usage, "total_tokens", 0) if usage else 0
-                    if p_tok or c_tok or t_tok:
-                        metrics.record_usage(provider.name, model, task, p_tok, c_tok, t_tok)
-
-                    # Успех — сбрасываем счетчик ошибок
-                    provider.failure_count = 0
-                    provider.circuit_open_until = 0.0
+                    self._record_provider_success(provider, model, task, response)
                     return response, provider
                 except Exception as exc:
                     last_error = exc
-
-                    # Если сбой связан с прокси или сетью, отправляем текущий прокси в кулдаун и переключаем
                     if _is_proxy_or_network_error(exc) and getattr(provider, "current_proxy", None):
                         proxy.proxy_pool.report_failure(provider.current_proxy, exc)
                         if hasattr(provider, "get_client"):
                             client = provider.get_client(force_refresh_proxy=True)
 
-                    # Проверяем, стоит ли делать retry
-                    is_retryable = _is_retryable_error(exc)
+                    if response_format is not None and _is_schema_unsupported_error(exc):
+                        # Отказ провайдера по параметру json_schema — не авария ключа/баланса,
+                        # не отключаем провайдер через Circuit Breaker, чтобы повторить без схемы.
+                        raise exc
 
+                    is_retryable = _is_retryable_error(exc)
                     if not is_retryable:
                         logger.warning(
-                            "Неповторяемая ошибка AI-провайдера (auth/config/bad_request) | provider=%s | model=%s | error=%s",
+                            "Неповторяемая ошибка AI-провайдера | provider=%s | model=%s | error=%s",
                             provider.name,
                             model,
                             exc,
                         )
-                        # Мгновенно отключаем провайдера при фатальных ошибках (401, 403, лимиты, бан IP)
                         cooldown = getattr(settings, "CIRCUIT_BREAKER_COOLDOWN_SECONDS", 600)
                         provider.circuit_open_until = time.time() + cooldown
                         provider.failure_count = getattr(settings, "CIRCUIT_BREAKER_THRESHOLD", 3)
@@ -418,11 +637,9 @@ class SupportAgent:
                         break
 
                     if attempt < max_attempts:
-                        # Exponential backoff с jitter
-                        jitter = random.uniform(0.1, 0.4)
-                        delay = (base_backoff * (2 ** (attempt - 1))) + jitter
+                        delay = (base_backoff * (2 ** (attempt - 1))) + random.uniform(0.1, 0.4)
                         logger.warning(
-                            "Временный сбой AI (%s), повторная попытка через %.2fс | provider=%s | model=%s | error=%s",
+                            "Временный сбой AI (%s), повтор через %.2fс | provider=%s | model=%s | error=%s",
                             attempt,
                             delay,
                             provider.name,
@@ -431,7 +648,6 @@ class SupportAgent:
                         )
                         time.sleep(delay)
 
-            # Если все попытки у провайдера провалились
             if is_retryable:
                 provider.failure_count += 1
                 threshold = getattr(settings, "CIRCUIT_BREAKER_THRESHOLD", 3)
@@ -453,30 +669,158 @@ class SupportAgent:
                     last_error.__class__.__name__ if last_error else "unknown",
                 )
 
-        assert last_error is not None
+        if last_error is None:
+            raise RuntimeError("Все AI-провайдеры временно недоступны (Circuit Breaker)")
         raise last_error
 
-    def _build_context(self, user_input: str) -> str:
-        # Короткие реплики («60», «да», «шлемофон») в RAG не идут: эмбеддер
-        # вытащит случайный документ с тем же числом или словом, и LLM
-        # уверенно ответит невпопад. Пусть отвечает по истории диалога.
-        if is_short_clarification(user_input):
-            return ""
-        try:
-            return self._index.search(user_input)
-        except Exception as exc:
-            log_exception("Поиск в базе знаний не выполнен", exc, query_preview=user_input[:200])
-            return ""
+    async def _acomplete(
+        self,
+        messages: list[dict],
+        temperature: float,
+        max_tokens: int,
+        task: str = "general",
+        response_format: dict | None = None,
+    ):
+        """Нативный асинхронный запрос провайдеров (AsyncOpenAI + asyncio.sleep + Circuit Breaker)."""
+        last_error: Exception | None = None
+        now = time.time()
 
-    def generate_answer(
+        for position, provider in enumerate(self._providers):
+            if provider.circuit_open_until > now:
+                logger.warning(
+                    "Провайдер %s временно отключен Circuit Breaker до %s, пропуск",
+                    provider.name,
+                    provider.circuit_open_until,
+                )
+                continue
+
+            model = provider.model_registry.get()
+            max_attempts = 2
+            base_backoff = 0.5
+            client = provider.get_async_client() if hasattr(provider, "get_async_client") else provider.client
+            is_retryable = False
+
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    create_kwargs = self._build_create_kwargs(
+                        provider, model, messages, temperature, max_tokens, response_format
+                    )
+                    maybe_coro = client.chat.completions.create(**create_kwargs)
+                    response = await maybe_coro if inspect.isawaitable(maybe_coro) else maybe_coro
+                    answer = response.choices[0].message.content or ""
+                    if not answer.strip():
+                        raise ValueError("Провайдер вернул пустой ответ")
+
+                    self._record_provider_success(provider, model, task, response)
+                    return response, provider
+                except Exception as exc:
+                    last_error = exc
+                    if _is_proxy_or_network_error(exc) and getattr(provider, "current_proxy", None):
+                        proxy.proxy_pool.report_failure(provider.current_proxy, exc)
+                        if hasattr(provider, "get_async_client"):
+                            client = provider.get_async_client(force_refresh_proxy=True)
+
+                    if response_format is not None and _is_schema_unsupported_error(exc):
+                        # Отказ провайдера по параметру json_schema — не авария ключа/баланса,
+                        # не отключаем провайдер через Circuit Breaker, чтобы повторить без схемы.
+                        raise exc
+
+                    is_retryable = _is_retryable_error(exc)
+                    if not is_retryable:
+                        logger.warning(
+                            "Неповторяемая ошибка AI-провайдера | provider=%s | model=%s | error=%s",
+                            provider.name,
+                            model,
+                            exc,
+                        )
+                        cooldown = getattr(settings, "CIRCUIT_BREAKER_COOLDOWN_SECONDS", 600)
+                        provider.circuit_open_until = time.time() + cooldown
+                        provider.failure_count = getattr(settings, "CIRCUIT_BREAKER_THRESHOLD", 3)
+                        logger.error(
+                            "Circuit Breaker мгновенно отключил %s на %sс из-за фатальной ошибки",
+                            provider.name,
+                            cooldown,
+                        )
+                        break
+
+                    if attempt < max_attempts:
+                        delay = (base_backoff * (2 ** (attempt - 1))) + random.uniform(0.1, 0.4)
+                        logger.warning(
+                            "Временный сбой AI (%s), повтор через %.2fс | provider=%s | model=%s | error=%s",
+                            attempt,
+                            delay,
+                            provider.name,
+                            model,
+                            exc.__class__.__name__,
+                        )
+                        await asyncio.sleep(delay)
+
+            if is_retryable:
+                provider.failure_count += 1
+                threshold = getattr(settings, "CIRCUIT_BREAKER_THRESHOLD", 3)
+                cooldown = getattr(settings, "CIRCUIT_BREAKER_COOLDOWN_SECONDS", 600)
+                if provider.failure_count >= threshold:
+                    provider.circuit_open_until = time.time() + cooldown
+                    logger.error(
+                        "Circuit Breaker сработал для %s (%s сбоев подряд), отключен на %sс",
+                        provider.name,
+                        provider.failure_count,
+                        cooldown,
+                    )
+
+            if position + 1 < len(self._providers):
+                logger.warning(
+                    "Сбой AI-провайдера, включён резерв | provider=%s | model=%s | error=%s",
+                    provider.name,
+                    model,
+                    last_error.__class__.__name__ if last_error else "unknown",
+                )
+
+        if last_error is None:
+            raise RuntimeError("Все AI-провайдеры временно недоступны (Circuit Breaker)")
+        raise last_error
+
+    def _build_context(
         self,
         user_input: str,
         conversation_history: list[dict] | None = None,
-        image_urls: list[str] | None = None,
-    ) -> str:
-        """Ответ игроку. История подаётся отдельными сообщениями user/assistant."""
-        context = self._build_context(user_input)
+        channel_name: str = "",
+    ) -> tuple[str, list[dict]]:
+        """Возвращает `(context_text, matched_metadata_list)` по текущему вопросу и контексту тикета."""
+        parsed = parse_ticket_message(user_input, channel_name=channel_name)
+        query = parsed.clean_question or extract_ticket_problem_text(user_input)
+        if needs_history_context(query):
+            prev_user = ""
+            for entry in reversed(conversation_history or []):
+                if isinstance(entry, dict) and entry.get("role") == "user":
+                    raw_prev = str(entry.get("content") or "")
+                    raw_prev = raw_prev.replace("[Пользователь]", "").replace("[Система]", "").strip()
+                    cleaned_prev = parse_ticket_message(raw_prev, channel_name=channel_name).clean_question
+                    if cleaned_prev and not is_short_clarification(cleaned_prev):
+                        prev_user = cleaned_prev
+                        break
+            if not prev_user and is_short_clarification(query):
+                return "", []
+            if prev_user:
+                query = f"{prev_user} {query}".strip()
 
+        try:
+            search_with_meta = getattr(self._index, "search_with_metadata", None)
+            if callable(search_with_meta):
+                return search_with_meta(query, channel_name=channel_name)
+            return self._index.search(query), []
+        except Exception as exc:
+            log_exception("Поиск в базе знаний не выполнен", exc, query_preview=query[:200])
+            return "", []
+
+    @staticmethod
+    def _assemble_messages(
+        user_input: str,
+        context: str,
+        conversation_history: list[dict] | None,
+        image_blocks: list[dict],
+        extra_system_instruction: str = "",
+    ) -> list[dict]:
         if context:
             context_block = f"КОНТЕКСТ ИЗ БАЗЫ ЗНАНИЙ:\n{context}"
         else:
@@ -487,12 +831,12 @@ class SupportAgent:
 
         messages: list[dict] = [{"role": "system", "content": prompts.system}]
 
-        # Инциденты идут отдельным system-сообщением после основного промпта:
-        # так они не тонут в истории диалога и действуют на любой вопрос.
-        # Когда инцидентов нет, блок не добавляется — токены не тратятся.
         incidents_block = incidents.prompt_block()
         if incidents_block:
             messages.append({"role": "system", "content": incidents_block})
+
+        if extra_system_instruction:
+            messages.append({"role": "system", "content": extra_system_instruction})
 
         for entry in conversation_history or []:
             if not isinstance(entry, dict):
@@ -502,11 +846,6 @@ class SupportAgent:
             if role in ("user", "assistant") and content:
                 messages.append({"role": role, "content": content})
 
-        image_blocks = fetch_images_as_base64(image_urls) if image_urls else []
-        only_image = user_input == IMAGE_ONLY_PLACEHOLDER
-        if image_urls and not image_blocks and only_image:
-            return IMAGE_LOAD_FAILED
-
         text_content = f"{context_block}\n\nТЕКУЩИЙ ВОПРОС ИГРОКА:\n{user_input}"
         if image_blocks:
             messages.append({
@@ -515,10 +854,24 @@ class SupportAgent:
             })
         else:
             messages.append({"role": "user", "content": text_content})
+        return messages
 
+    def generate_answer(
+        self,
+        user_input: str,
+        conversation_history: list[dict] | None = None,
+        image_urls: list[str] | None = None,
+    ) -> str:
+        """Синхронный ответ игроку (обратная совместимость)."""
+        context, _ = self._build_context(user_input, conversation_history)
+        image_blocks = fetch_images_as_base64(image_urls) if image_urls else []
+        only_image = user_input == IMAGE_ONLY_PLACEHOLDER
+        if image_urls and not image_blocks and only_image:
+            return IMAGE_LOAD_FAILED
+
+        messages = self._assemble_messages(user_input, context, conversation_history, image_blocks)
         logger.info(
-            "Запрос к AI | primary_model=%s | messages=%s | has_context=%s | инцидентов=%s | "
-            "images=%s | preview=%s",
+            "Запрос к AI | primary_model=%s | messages=%s | has_context=%s | инцидентов=%s | images=%s | preview=%s",
             self._providers[0].model_registry.get(),
             len(messages),
             bool(context),
@@ -533,26 +886,13 @@ class SupportAgent:
             )
             answer = response.choices[0].message.content or ""
             finish_reason = response.choices[0].finish_reason
-            
             if finish_reason == "length":
                 logger.warning(
-                    "Ответ AI обрезан (finish_reason=length), возможно не хватает max_tokens | "
-                    "model=%s | max_tokens=%s | preview=%s",
+                    "Ответ AI обрезан (finish_reason=length) | model=%s | max_tokens=%s | preview=%s",
                     provider.model_registry.get(),
                     settings.AI_MAX_TOKENS,
                     answer[:200].replace("\n", " "),
                 )
-            
-            usage = getattr(response, "usage", None)
-            tokens_str = f" | tokens={getattr(usage, 'total_tokens', '?')}" if usage else ""
-            logger.info(
-                "Ответ AI получен | provider=%s | model=%s%s | finish_reason=%s | preview=%s",
-                provider.name,
-                provider.model_registry.get(),
-                tokens_str,
-                finish_reason,
-                answer[:200].replace("\n", " "),
-            )
             return answer or ERROR_GENERIC
         except Exception as exc:
             log_exception(
@@ -563,12 +903,105 @@ class SupportAgent:
             )
             return _classify_error(exc)
 
-    def compose_reminder(self, transcript: str) -> str:
-        """Текст напоминания игроку, который давно ждёт ответа.
+    async def agenerate_answer(
+        self,
+        user_input: str,
+        conversation_history: list[dict] | None = None,
+        image_urls: list[str] | None = None,
+        channel_name: str = "",
+        extra_system_instruction: str = "",
+        response_format: dict | None = None,
+        known_facts: dict[str, str] | None = None,
+        collect_step_count: int = 0,
+    ) -> tuple[str, list[dict]]:
+        """Нативный асинхронный ответ игроку. Возвращает `(raw_answer, matched_metadatas)`."""
+        from bot import policy
 
-        Вызывающая сторона обязана иметь запасную статичную фразу: любая
-        ошибка здесь не должна отменять само напоминание.
-        """
+        context, matched_metas = await asyncio.to_thread(
+            self._build_context, user_input, conversation_history, channel_name
+        )
+        image_blocks = await fetch_images_as_base64_async(image_urls) if image_urls else []
+        only_image = user_input == IMAGE_ONLY_PLACEHOLDER
+        if image_urls and not image_blocks and only_image:
+            return IMAGE_LOAD_FAILED, matched_metas
+
+        clean_q = parse_ticket_message(
+            user_input, channel_name=channel_name, has_images=bool(image_blocks)
+        ).clean_question or user_input
+        policy_hint = policy.build_policy_instruction(
+            matched_metas=matched_metas,
+            known_facts=known_facts or {},
+            clean_question=clean_q,
+            collect_step_count=collect_step_count,
+        )
+        combined_extra = "\n\n".join(p for p in (policy_hint, extra_system_instruction) if p)
+
+        messages = self._assemble_messages(
+            user_input,
+            context,
+            conversation_history,
+            image_blocks,
+            extra_system_instruction=combined_extra,
+        )
+        logger.info(
+            "Async запрос к AI | primary_model=%s | messages=%s | has_context=%s | инцидентов=%s | images=%s | preview=%s",
+            self._providers[0].model_registry.get(),
+            len(messages),
+            bool(context),
+            len(incidents.active()),
+            len(image_blocks),
+            user_input[:200].replace("\n", " "),
+        )
+
+        try:
+            if response_format is not None:
+                try:
+                    response, provider = await self._acomplete(
+                        messages,
+                        settings.AI_TEMPERATURE,
+                        settings.AI_MAX_TOKENS,
+                        task="reply",
+                        response_format=response_format,
+                    )
+                except Exception as schema_exc:
+                    # Fallback на текстовый ответ, если конкретная модель не поддерживает json_schema
+                    logger.warning(
+                        "Structured JSON не поддержан провайдером (%s), повтор в обычном режиме",
+                        schema_exc,
+                    )
+                    response, provider = await self._acomplete(
+                        messages,
+                        settings.AI_TEMPERATURE,
+                        settings.AI_MAX_TOKENS,
+                        task="reply",
+                        response_format=None,
+                    )
+            else:
+                response, provider = await self._acomplete(
+                    messages, settings.AI_TEMPERATURE, settings.AI_MAX_TOKENS, task="reply"
+                )
+
+            answer = response.choices[0].message.content or ""
+            finish_reason = response.choices[0].finish_reason
+            if finish_reason == "length":
+                logger.warning(
+                    "Ответ AI обрезан (finish_reason=length) | model=%s | max_tokens=%s | preview=%s",
+                    provider.model_registry.get(),
+                    settings.AI_MAX_TOKENS,
+                    answer[:200].replace("\n", " "),
+                )
+            return (answer or ERROR_GENERIC), matched_metas
+        except Exception as exc:
+            log_exception(
+                "Ошибка async-генерации ответа AI",
+                exc,
+                model=self._providers[0].model_registry.get(),
+                user_input_preview=user_input[:200],
+            )
+            return _classify_error(exc), matched_metas
+
+    def compose_reminder(self, transcript: str) -> str:
+        """Текст напоминания игроку (sync)."""
         prompt = prompts.reminder.replace("{TRANSCRIPT}", transcript)
         response, provider = self._complete(
             [
@@ -582,25 +1015,47 @@ class SupportAgent:
                 {"role": "user", "content": prompt},
             ],
             0.5,
-            512,  # Для напоминаний max_tokens=512 (с запасом для reasoning-моделей)
+            512,
             task="reminder",
         )
         answer = response.choices[0].message.content or ""
-        finish_reason = response.choices[0].finish_reason
-        
-        # Если модель не закончила генерацию, это обрезанный ответ.
-        if finish_reason == "length":
+        if response.choices[0].finish_reason == "length":
             logger.warning(
-                "Ответ напоминания обрезан (finish_reason=length), "
-                "используем статичную фразу | model=%s",
+                "Ответ напоминания обрезан (finish_reason=length), используем статичную фразу | model=%s",
                 provider.model_registry.get(),
             )
             return ""
-        
+        return answer
+
+    async def acompose_reminder(self, transcript: str) -> str:
+        """Текст напоминания игроку (native async)."""
+        prompt = prompts.reminder.replace("{TRANSCRIPT}", transcript)
+        response, provider = await self._acomplete(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "Ты пишешь короткие вежливые напоминания игрокам поддержки. "
+                        "Никогда не называешь сроки и не выдумываешь факты."
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+            0.5,
+            512,
+            task="reminder",
+        )
+        answer = response.choices[0].message.content or ""
+        if response.choices[0].finish_reason == "length":
+            logger.warning(
+                "Ответ напоминания обрезан (finish_reason=length), используем статичную фразу | model=%s",
+                provider.model_registry.get(),
+            )
+            return ""
         return answer
 
     def summarize_ticket(self, transcript: str) -> str:
-        """Сводка тикета для администратора."""
+        """Сводка тикета для администратора (sync)."""
         prompt = prompts.summary.replace("{TRANSCRIPT}", transcript)
         response, provider = self._complete(
             [
@@ -618,25 +1073,52 @@ class SupportAgent:
             task="summary",
         )
         answer = response.choices[0].message.content or ""
-        finish_reason = response.choices[0].finish_reason
-        
-        if finish_reason == "length":
+        if response.choices[0].finish_reason == "length":
             logger.warning(
                 "Сводка тикета обрезана (finish_reason=length) | model=%s",
                 provider.model_registry.get(),
             )
-        
+        return answer or "Не удалось получить сводку."
+
+    async def asummarize_ticket(self, transcript: str) -> str:
+        """Сводка тикета для администратора (native async)."""
+        prompt = prompts.summary.replace("{TRANSCRIPT}", transcript)
+        response, provider = await self._acomplete(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "Ты помогаешь администраторам быстро понять суть тикета. "
+                        "Не выдумывай факты."
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+            0.1,
+            1024,
+            task="summary",
+        )
+        answer = response.choices[0].message.content or ""
+        if response.choices[0].finish_reason == "length":
+            logger.warning(
+                "Сводка тикета обрезана (finish_reason=length) | model=%s",
+                provider.model_registry.get(),
+            )
         return answer or "Не удалось получить сводку."
 
 
 __all__ = [
     "ERROR_PREFIX",
     "ERROR_TIMEOUT",
+    "LlmProvider",
+    "ModelRegistry",
     "SupportAgent",
     "TRANSFER_ANSWER",
     "build_proxy_url",
     "create_client",
     "create_providers",
-    "models",
     "fallback_models",
+    "fetch_images_as_base64",
+    "fetch_images_as_base64_async",
+    "models",
 ]

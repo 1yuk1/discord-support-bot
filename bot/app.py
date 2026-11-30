@@ -60,6 +60,7 @@ def _create_bot() -> commands.Bot:
 
 def build_application() -> commands.Bot:
     """Инициализирует всё, что нужно боту, и регистрирует обработчики."""
+    settings.validate_runtime_settings()
     ticket_logs.ensure_directories()
 
     # Каталог для инцидентов: команда /incident add не должна падать из-за
@@ -89,6 +90,7 @@ def build_application() -> commands.Bot:
 
     agent = SupportAgent(create_providers(), index)
     bot = _create_bot()
+    bot._support_agent = agent
     router = MessageRouter(bot, agent)
 
     _register_events(bot, router)
@@ -131,16 +133,35 @@ async def _sync_command_tree(bot: commands.Bot) -> None:
         logger.info("Всего slash-команд зарегистрировано: %s", total)
 
 
+def _collect_live_channel_ids(bot: commands.Bot) -> set[int] | None:
+    """Возвращает множество всех открытых каналов на серверах бота.
+
+    Пока канал физически существует в Discord, его состояние и human_mode
+    не должны удаляться по 7-дневному STATE_TTL_SECONDS.
+    """
+    guilds = getattr(bot, "guilds", None) or []
+    if not guilds:
+        return None
+    ids: set[int] = set()
+    for guild in guilds:
+        for ch in getattr(guild, "channels", None) or []:
+            cid = getattr(ch, "id", None)
+            if isinstance(cid, int):
+                ids.add(cid)
+    return ids or None
+
+
 def _register_events(bot: commands.Bot, router: MessageRouter) -> None:
+    initialized = False
 
     @tasks.loop(seconds=max(settings.STATE_SAVE_INTERVAL_SECONDS, 5))
     async def persist_state_loop():
-        store.save()
+        await asyncio.to_thread(store.save)
 
     @tasks.loop(hours=1)
     async def cleanup_state_loop():
-        store.cleanup_expired()
-        store.save()
+        store.cleanup_expired(active_channel_ids=_collect_live_channel_ids(bot))
+        await asyncio.to_thread(store.save)
 
     @tasks.loop(hours=max(settings.LOG_ARCHIVE_INTERVAL_HOURS, 1))
     async def archive_logs_loop():
@@ -157,9 +178,15 @@ def _register_events(bot: commands.Bot, router: MessageRouter) -> None:
 
     @bot.event
     async def on_ready():
+        nonlocal initialized
+        if initialized:
+            logger.info("Переподключение к Discord выполнено: %s (состояние сохранено в памяти)", bot.user)
+            return
+        initialized = True
+
         logger.info("Бот запущен: %s", bot.user)
-        store.load()
-        
+        await asyncio.to_thread(store.load, _collect_live_channel_ids(bot))
+
         from bot.commands import set_translator
         await set_translator(bot)
         await _sync_command_tree(bot)
@@ -172,14 +199,16 @@ def _register_events(bot: commands.Bot, router: MessageRouter) -> None:
 
         if settings.REMINDERS_ENABLED and not reminders_loop.is_running():
             if settings.REMINDER_PING_ROLE_IDS or settings.REMINDER_CATEGORY_OVERRIDES:
+                from bot.reminders import format_schedule
+
                 reminders_loop.start()
                 logger.info(
-                    "Напоминания включены | проверка каждые %sмин | простой %sч | "
-                    "повтор %sч | лимит %s/сутки | роли для пинга=%s",
+                    "Напоминания включены | проверка каждые %sмин | расписание %s | "
+                    "подряд до AFK=%s | режим=%s | роли для пинга=%s",
                     settings.REMINDER_CHECK_INTERVAL_MINUTES,
-                    settings.REMINDER_IDLE_HOURS,
-                    settings.REMINDER_REPEAT_HOURS,
-                    settings.REMINDER_MAX_PER_DAY,
+                    format_schedule(settings.REMINDER_SCHEDULE),
+                    settings.REMINDER_MAX_CONSECUTIVE,
+                    settings.REMINDER_MESSAGE_MODE,
                     settings.REMINDER_PING_ROLE_IDS or "заданы по категориям",
                 )
             else:
@@ -255,9 +284,11 @@ def _register_events(bot: commands.Bot, router: MessageRouter) -> None:
 
     @bot.event
     async def on_guild_channel_delete(channel):
+        cid = getattr(channel, "id", None)
+        router.drop_channel_lock(cid)
         await asyncio.to_thread(ticket_logs.archive_closed_ticket, channel)
-        if store.remove(getattr(channel, "id", None)):
-            store.save(force=True)
+        if store.remove(cid):
+            await asyncio.to_thread(store.save, True)
             logger.info(
                 "Состояние удалённого канала очищено | channel_id=%s",
                 getattr(channel, "id", "unknown"),
@@ -276,6 +307,9 @@ def _install_shutdown_handlers(bot: commands.Bot) -> None:
     async def shutdown(sig_name: str) -> None:
         logger.info("Получен сигнал %s, сохраняю состояние и останавливаюсь", sig_name)
         store.save(force=True)
+        support_agent = getattr(bot, "_support_agent", None)
+        if support_agent is not None and hasattr(support_agent, "aclose"):
+            await support_agent.aclose()
         await bot.close()
 
     for sig_name in ("SIGTERM", "SIGINT"):

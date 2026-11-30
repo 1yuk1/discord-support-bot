@@ -7,9 +7,12 @@ import pytest
 from bot.filters import (
     extract_image_urls,
     extract_message_text,
+    extract_ticket_problem_text,
+    is_chitchat_or_thanks,
     is_short_clarification,
     is_ticket_close_notification,
     is_ticket_opening_message,
+    is_ticket_system_ignore,
     is_trivial_text,
     should_use_message_as_question,
 )
@@ -98,3 +101,38 @@ def test_should_use_message_as_question():
     assert should_use_message_as_question(
         make_message(attachments=[make_attachment("https://cdn/a.png", content_type="image/png")])
     )
+
+
+def test_ticket_system_ignore_catches_welcome_and_boosty_boiler():
+    assert is_ticket_system_ignore("Welcome Support will be with you shortly. To close this press the close button")
+    assert is_ticket_system_ignore(
+        ", создал новый тикет Привет, чтобы задонатить на наш сервер из другой страны используй сервис - https://boosty.to/ingrog."
+    )
+    assert not is_ticket_system_ignore("Игрок создал новый тикет: не могу зайти на сервер")
+
+
+def test_extract_ticket_problem_text_strips_form_noise():
+    raw = (
+        ", создал новый тикет Привет, ожидай ответа от администрации. "
+        "Не нужно пинговать администраторов, модераторов или хелперов. "
+        "Ваш никнейм ImtheCookie Что случилось? *Приложите фото\\видео позже "
+        "запрещен ли мод который хп показывает "
+        "Bedrock Edition(телефонное издание)? да\\нет нет "
+        "На каком режиме играете? LITE1-3 | PRAC LITE2"
+    )
+    cleaned = extract_ticket_problem_text(raw)
+    assert "запрещен ли мод который хп показывает" in cleaned
+    assert "Bedrock" not in cleaned
+    assert "пинговать" not in cleaned
+
+
+def test_single_word_domain_queries_go_to_rag():
+    for word in ("донат", "бусти", "вайп", "приват", "/ps", "ip"):
+        assert not is_short_clarification(word)
+
+
+def test_chitchat_thanks_detected():
+    assert is_chitchat_or_thanks("спасибо")
+    assert is_chitchat_or_thanks("спасибо бот михаил")
+    assert not is_chitchat_or_thanks("спасибо, а как зайти?")
+    assert not is_chitchat_or_thanks("донат не пришел")

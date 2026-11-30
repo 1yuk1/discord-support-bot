@@ -1,43 +1,43 @@
-"""Обработка входящих сообщений: фильтры, склейка, вызов AI."""
+"""Обработка входящих сообщений: фильтры, склейка, очередь канала, вызов AI."""
 
 import asyncio
 import time
 
-from bot import settings
+from bot import intake, mention_moderation, policy, reminders, settings, ticket_logs
 from bot.discord_client import moderate_ping_spam, safe_send
+from bot.escalation import (
+    TRANSFER_ANSWER,
+    is_user_human_transfer,
+    should_force_human_transfer,
+)
+from bot.filters import (
+    IMAGE_ONLY_PLACEHOLDER,
+    extract_image_urls,
+    extract_message_text,
+    is_chitchat_or_thanks,
+    is_ticket_channel_allowed,
+    is_ticket_close_notification,
+    is_ticket_opening_message,
+    is_ticket_system_ignore,
+    should_use_message_as_question,
+)
 from bot.limits import (
     channel_cooldown_remaining,
     global_rate_limiter,
     is_duplicate_message,
     user_flood_detected,
 )
-from bot.escalation import (
-    TRANSFER_ANSWER,
-    is_llm_human_transfer,
-    is_user_human_transfer,
-    should_force_human_transfer,
-    strip_transfer_tag,
-)
-from bot.filters import (
-    IMAGE_ONLY_PLACEHOLDER,
-    extract_image_urls,
-    extract_message_text,
-    is_admin_member,
-    is_staff_member,
-    is_ticket_channel_allowed,
-    is_ticket_close_notification,
-    is_ticket_opening_message,
-    should_use_message_as_question,
-)
 from bot.llm import ERROR_PREFIX, ERROR_TIMEOUT
-from bot.logging_setup import channel_label, logger
+from bot.logging_setup import channel_label, log_exception, logger
 from bot.state import store
 from bot.text_utils import normalize_for_dedup
-from bot import mention_moderation, reminders, ticket_logs
 
 COOLDOWN_NOTICE = "⏳ Подождите {seconds} секунд перед следующим вопросом."
 GLOBAL_LIMIT_NOTICE = "⏳ Слишком много сообщений. Подождите минуту."
 FLOOD_NOTICE = "⏳ Не флудите! Подождите перед следующим вопросом."
+
+# Флаг активной политики: вступление живого стаффа в канал ставит бота на тихую паузу.
+STAFF_REPLY_PAUSES_BOT = True
 
 
 class MessageRouter:
@@ -47,18 +47,24 @@ class MessageRouter:
         self._bot = bot
         self._agent = agent
         self._semaphore = asyncio.Semaphore(max(settings.AI_MAX_CONCURRENT_REQUESTS, 1))
+        self._channel_locks: dict[object, asyncio.Lock] = {}
         self._ticket_categories = set(settings.TICKET_CATEGORY_IDS)
         self._bot_role_ids = set(settings.BOT_ROLE_IDS)
         self._ignored_role_ids = set(settings.IGNORED_ROLE_IDS)
         self.reminder_service = reminders.ReminderService(bot, agent)
 
-    def refresh_settings(self) -> None:
-        """Перечитывает id категорий и ролей после /config reload.
+    def _get_channel_lock(self, channel_id) -> asyncio.Lock:
+        lock = self._channel_locks.get(channel_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._channel_locks[channel_id] = lock
+        return lock
 
-        Роутер копирует их в множества при создании: без этого вызова правка
-        ticket_category_ids в файле применилась бы только после рестарта.
-        Семафор не пересоздаём — активные запросы к AI держат его слоты.
-        """
+    def drop_channel_lock(self, channel_id) -> None:
+        self._channel_locks.pop(channel_id, None)
+
+    def refresh_settings(self) -> None:
+        """Перечитывает id категорий и ролей после /config reload."""
         self._ticket_categories = set(settings.TICKET_CATEGORY_IDS)
         self._bot_role_ids = set(settings.BOT_ROLE_IDS)
         self._ignored_role_ids = set(settings.IGNORED_ROLE_IDS)
@@ -84,7 +90,9 @@ class MessageRouter:
         guild_id = getattr(guild, "id", None)
         guild_cfg = settings.get_guild_config(guild_id)
         staff_roles = set(guild_cfg.staff_role_ids or self._ignored_role_ids)
-        if staff_roles and any(getattr(role, "id", None) in staff_roles for role in getattr(member, "roles", []) or []):
+        if staff_roles and any(
+            getattr(role, "id", None) in staff_roles for role in getattr(member, "roles", []) or []
+        ):
             return True
         return False
 
@@ -101,7 +109,7 @@ class MessageRouter:
             return False
         return any(role.id in required_roles for role in getattr(member, "roles", []) or [])
 
-    # ── Debounce ─────────────────────────────────────────────────────────────
+    # ── Debounce и очередь досылов ───────────────────────────────────────────
     @staticmethod
     def cancel_debounce(state: dict) -> None:
         task = state.get("debounce_task")
@@ -119,7 +127,7 @@ class MessageRouter:
 
         for part in parts:
             text = (part.get("text") or "").strip()
-            if text and (
+            if text and text != IMAGE_ONLY_PLACEHOLDER and (
                 not texts or normalize_for_dedup(texts[-1]) != normalize_for_dedup(text)
             ):
                 texts.append(text)
@@ -128,7 +136,10 @@ class MessageRouter:
                     images.append(url)
             author_is_bot = author_is_bot or bool(part.get("author_is_bot"))
 
-        return "\n".join(texts).strip(), images, author_is_bot
+        merged_text = "\n".join(texts).strip()
+        if not merged_text and images:
+            merged_text = IMAGE_ONLY_PLACEHOLDER
+        return merged_text, images, author_is_bot
 
     def queue_message(self, channel, state: dict, text: str, image_urls, author_is_bot) -> bool:
         """Кладёт сообщение в буфер склейки. False — склейка отключена."""
@@ -188,113 +199,233 @@ class MessageRouter:
                 channel_id=getattr(channel, "id", "unknown"),
             )
 
-    # ── Ответ AI ─────────────────────────────────────────────────────────────
+    # ── Ответ AI с per-channel сериализацией, Policy Layer и очередью досылов ─
+    async def _invoke_agent_answer(
+        self,
+        channel_id,
+        state: dict,
+        text: str,
+        history_snapshot: list[dict],
+        image_urls,
+    ) -> tuple[str, list[dict]]:
+        async with self._semaphore:
+            try:
+                agen_fn = getattr(self._agent, "agenerate_answer", None)
+                if callable(agen_fn):
+                    coro = agen_fn(
+                        text,
+                        history_snapshot,
+                        image_urls,
+                        channel_name=state.get("channel_name", ""),
+                        response_format=policy.STRUCTURED_RESPONSE_FORMAT,
+                        known_facts=store.flat_facts(state),
+                        collect_step_count=int(state.get("collect_step_count", 0) or 0),
+                    )
+                    return await asyncio.wait_for(
+                        coro,
+                        timeout=settings.AI_REQUEST_TIMEOUT_SECONDS + 10,
+                    )
+
+                gen_fn = self._agent.generate_answer
+                if asyncio.iscoroutinefunction(gen_fn):
+                    raw = await asyncio.wait_for(
+                        gen_fn(text, history_snapshot, image_urls),
+                        timeout=settings.AI_REQUEST_TIMEOUT_SECONDS + 10,
+                    )
+                else:
+                    raw = await asyncio.wait_for(
+                        asyncio.to_thread(gen_fn, text, history_snapshot, image_urls),
+                        timeout=settings.AI_REQUEST_TIMEOUT_SECONDS + 10,
+                    )
+                return raw, []
+            except asyncio.TimeoutError:
+                logger.error(
+                    "AI превысил таймаут | channel_id=%s | timeout=%sс",
+                    channel_id,
+                    settings.AI_REQUEST_TIMEOUT_SECONDS,
+                )
+                return ERROR_TIMEOUT, []
+
     async def run_ai_reply(self, channel, state: dict, text: str, image_urls, author_is_bot) -> None:
         channel_id = getattr(channel, "id", "unknown")
 
         if state.get("human_mode") or state.get("bot_disabled"):
             return
-        if state.get("ai_busy"):
-            logger.info("AI уже отвечает в этом канале, пропуск | channel_id=%s", channel_id)
-            return
 
-        if is_duplicate_message(state, text):
+        lock = self._get_channel_lock(channel_id)
+        if state.get("ai_busy") or lock.locked():
+            state.setdefault("queued_followups", []).append({
+                "text": text,
+                "image_urls": list(image_urls or []),
+                "author_is_bot": bool(author_is_bot),
+            })
             logger.info(
-                "Пропуск дубликата | channel_id=%s | preview=%s",
+                "AI занят в канале — досыл поставлен в очередь (%s шт.) | channel_id=%s",
+                len(state["queued_followups"]),
                 channel_id,
-                text[:200].replace("\n", " "),
             )
             return
 
-        cooldown = channel_cooldown_remaining(state)
-        if cooldown > 0:
-            await safe_send(channel, COOLDOWN_NOTICE.format(seconds=cooldown))
-            return
+        async with lock:
+            cur_text = text
+            cur_images = list(image_urls or [])
+            cur_is_bot = bool(author_is_bot)
+            is_followup_turn = False
 
-        if not global_rate_limiter.allow():
-            await safe_send(channel, GLOBAL_LIMIT_NOTICE)
-            return
+            while True:
+                if state.get("human_mode") or state.get("bot_disabled"):
+                    state["queued_followups"] = []
+                    return
 
-        logger.info(
-            "Генерация ответа | channel_id=%s | preview=%s",
-            channel_id,
-            text[:200].replace("\n", " "),
-        )
-
-        state["ai_busy"] = True
-        answer = None
-        try:
-            async def _generate_task():
-                async with self._semaphore:
-                    try:
-                        return await asyncio.wait_for(
-                            asyncio.to_thread(
-                                self._agent.generate_answer,
-                                text,
-                                state["history"],
-                                image_urls,
-                            ),
-                            timeout=settings.AI_REQUEST_TIMEOUT_SECONDS + 10,
-                        )
-                    except asyncio.TimeoutError:
-                        logger.error(
-                            "AI превысил таймаут | channel_id=%s | timeout=%sс",
+                if not is_followup_turn:
+                    if is_duplicate_message(state, cur_text) and not cur_images:
+                        logger.info(
+                            "Пропуск дубликата | channel_id=%s | preview=%s",
                             channel_id,
-                            settings.AI_REQUEST_TIMEOUT_SECONDS,
+                            cur_text[:200].replace("\n", " "),
                         )
-                        return ERROR_TIMEOUT
+                        return
 
-            # typing() не должен ломать ответ при сетевых сбоях Discord / прокси
-            try:
-                async with channel.typing():
-                    answer = await _generate_task()
-            except Exception as typing_exc:
-                logger.debug("Сбой отправки статуса 'typing' в Discord (игнорируется): %s", typing_exc)
-                answer = await _generate_task()
-        except Exception as exc:
-            log_exception("Сбой в run_ai_reply", exc, channel_id=channel_id)
-            answer = ERROR_TIMEOUT
-        finally:
-            state["ai_busy"] = False
+                    cooldown = channel_cooldown_remaining(state)
+                    if cooldown > 0:
+                        await safe_send(channel, COOLDOWN_NOTICE.format(seconds=cooldown))
+                        return
 
-        is_error = bool(answer) and answer.startswith(ERROR_PREFIX)
-        is_transfer = bool(answer) and is_llm_human_transfer(answer)
-        clean_answer = strip_transfer_tag(answer) if answer else answer
+                if not global_rate_limiter.allow():
+                    await safe_send(channel, GLOBAL_LIMIT_NOTICE)
+                    return
 
-        if is_error:
-            logger.warning(
-                "Игроку отправлен текст ошибки | channel_id=%s | answer=%s", channel_id, answer
-            )
+                logger.info(
+                    "Генерация ответа | channel_id=%s | followup=%s | preview=%s",
+                    channel_id,
+                    is_followup_turn,
+                    cur_text[:200].replace("\n", " "),
+                )
 
-        await safe_send(channel, clean_answer)
+                intake_res = intake.parse_ticket_message(
+                    cur_text,
+                    channel_name=state.get("channel_name", ""),
+                    has_images=bool(cur_images),
+                )
+                if intake_res.facts:
+                    store.update_facts(
+                        state,
+                        intake_res.facts,
+                        source="ticket_header" if intake_res.is_opening_form else "user_message",
+                    )
+                clean_q = intake_res.clean_question or cur_text
 
-        state["last_message"] = text
-        state["last_message_time"] = time.time()
-        if not is_error:
-            state["last_answer_time"] = time.time()
+                state["ai_busy"] = True
+                raw_answer = None
+                matched_metas: list[dict] = []
+                history_snapshot = list(state["history"])
+                try:
+                    try:
+                        async with channel.typing():
+                            raw_answer, matched_metas = await self._invoke_agent_answer(
+                                channel_id, state, cur_text, history_snapshot, cur_images
+                            )
+                    except Exception as typing_exc:
+                        if raw_answer is None:
+                            logger.debug(
+                                "Сбой отправки статуса 'typing' в Discord (игнорируется): %s",
+                                typing_exc,
+                            )
+                            raw_answer, matched_metas = await self._invoke_agent_answer(
+                                channel_id, state, cur_text, history_snapshot, cur_images
+                            )
+                except Exception as exc:
+                    log_exception("Сбой в run_ai_reply", exc, channel_id=channel_id)
+                    raw_answer = ERROR_TIMEOUT
+                finally:
+                    state["ai_busy"] = False
 
-        ticket_logs.append_entry(channel, 0, "user", text, bot_response=clean_answer)
-        store.append_turn(state, text, clean_answer, author_is_bot)
-        store.touch(state)
-        store.mark_dirty()
+                if state.get("human_mode") or state.get("bot_disabled"):
+                    state["queued_followups"] = []
+                    logger.info(
+                        "Ответ отменён: канал перешёл в human_mode/bot_disabled во время генерации | channel_id=%s",
+                        channel_id,
+                    )
+                    return
 
-        if is_transfer:
-            self._activate_human_mode(channel, state, "llm_in_answer")
+                is_error = bool(raw_answer) and raw_answer.startswith(ERROR_PREFIX)
+                if is_error:
+                    clean_answer = raw_answer
+                    target_status = state.get("ticket_status", "AUTO_SUPPORT")
+                    logger.warning(
+                        "Игроку отправлен текст ошибки | channel_id=%s | answer=%s",
+                        channel_id,
+                        raw_answer,
+                    )
+                else:
+                    parsed_out = policy.parse_agent_response(raw_answer or "")
+                    if parsed_out.extracted_facts:
+                        store.update_facts(state, parsed_out.extracted_facts, source="llm_extracted")
+                    if parsed_out.summary_note:
+                        state["summary_draft"] = f"[Со слов игрока] {parsed_out.summary_note}"
 
-    def _activate_human_mode(self, channel, state: dict, reason: str) -> None:
+                    clean_answer, target_status = policy.decide_post_turn_transition(
+                        clean_question=clean_q,
+                        matched_metas=matched_metas,
+                        parsed_output=parsed_out,
+                        known_facts=store.flat_facts(state),
+                        collect_step_count=int(state.get("collect_step_count", 0) or 0),
+                    )
+
+                await safe_send(channel, clean_answer)
+
+                state["last_message"] = cur_text
+                state["last_message_time"] = time.time()
+                if not is_error:
+                    state["last_answer_time"] = time.time()
+
+                ticket_logs.append_entry(channel, 0, "user", cur_text, bot_response=clean_answer)
+                store.append_turn(state, cur_text, clean_answer, cur_is_bot)
+                store.touch(state)
+                store.mark_dirty()
+
+                if target_status == "HUMAN_MODE":
+                    state["queued_followups"] = []
+                    self._activate_human_mode(channel, state, "llm_in_answer")
+                    return
+                elif target_status == "COLLECTING_INFO" and not is_error:
+                    state["ticket_status"] = "COLLECTING_INFO"
+                    state["collect_step_count"] = int(state.get("collect_step_count", 0) or 0) + 1
+                    store.mark_dirty()
+                elif not is_error:
+                    state["ticket_status"] = "AUTO_SUPPORT"
+
+                queued = state.get("queued_followups") or []
+                if not queued:
+                    break
+
+                state["queued_followups"] = []
+                cur_text, cur_images, cur_is_bot = self._merge_parts(queued)
+                if not cur_text and not cur_images:
+                    break
+                if not cur_is_bot and not cur_images and is_chitchat_or_thanks(cur_text):
+                    break
+                is_followup_turn = True
+
+    def _activate_human_mode(self, channel, state: dict, reason: str, silent_log: bool = False) -> None:
         state["human_mode"] = True
+        state["ticket_status"] = "HUMAN_MODE"
+        state["transfer_reason"] = reason
+        self.cancel_debounce(state)
+        state["queued_followups"] = []
         store.mark_dirty()
         store.save(force=True)
 
-        bot_user = self._bot.user
-        ticket_logs.append_entry(
-            channel,
-            bot_user.id if bot_user is not None else 0,
-            str(bot_user) if bot_user is not None else "bot",
-            "Режим передачи человеку активирован",
-            is_human_transfer=True,
-            transfer_reason=reason,
-        )
+        if not silent_log:
+            bot_user = self._bot.user
+            ticket_logs.append_entry(
+                channel,
+                bot_user.id if bot_user is not None else 0,
+                str(bot_user) if bot_user is not None else "bot",
+                "Режим передачи человеку активирован",
+                is_human_transfer=True,
+                transfer_reason=reason,
+            )
         logger.info(
             "Тикет передан человеку | channel_id=%s | reason=%s",
             getattr(channel, "id", "unknown"),
@@ -304,6 +435,7 @@ class MessageRouter:
     async def _handle_transfer_request(self, message, state: dict, text: str, reason: str) -> None:
         """Просьба о человеке идёт в обход рейтлимитов."""
         self.cancel_debounce(state)
+        state["queued_followups"] = []
         await safe_send(message.channel, TRANSFER_ANSWER)
 
         now = time.time()
@@ -311,6 +443,8 @@ class MessageRouter:
         state["last_message_time"] = now
         state["last_answer_time"] = now
         state["human_mode"] = True
+        state["ticket_status"] = "HUMAN_MODE"
+        state["transfer_reason"] = reason
         store.mark_dirty()
         store.save(force=True)
 
@@ -384,17 +518,32 @@ class MessageRouter:
         if message.author.bot and not should_use_message_as_question(message):
             return
 
-        # Активность отмечаем ДО игнора по роли: ответ хелпера обязан сбросить
-        # отсчёт напоминаний, хотя сам бот на такие сообщения не реагирует.
+        # Активность отмечаем ДО обработки стаффа: ответ хелпера обязан сбросить
+        # отсчёт напоминаний.
         self._record_reminder_activity(message, channel_id)
 
+        state = store.get_or_create(channel_id)
+        ch_name = getattr(channel, "name", "") or ""
+        if ch_name:
+            state["channel_name"] = ch_name
+
+        # Вступление живого сотрудника стаффа в тикет: бот молча уступает диалог человеку,
+        # не отправляя никаких лишних сообщений в канал.
         if not message.author.bot and self.has_ignored_role(message.author):
-            logger.info(
-                "Игнор по роли | channel=%s | author=%s", ch_label, message.author
-            )
+            if STAFF_REPLY_PAUSES_BOT and not state.get("bot_disabled") and not state.get("human_mode"):
+                store.touch(state)
+                self._activate_human_mode(channel, state, "staff_replied", silent_log=True)
+                logger.info(
+                    "Сотрудник ответил в тикете — бот переведён на тихую паузу | channel=%s | author=%s",
+                    ch_label,
+                    message.author,
+                )
+            else:
+                logger.info(
+                    "Игнор по роли | channel=%s | author=%s", ch_label, message.author
+                )
             return
 
-        state = store.get_or_create(channel_id)
         store.touch(state)
 
         if message.id in state["processed_message_ids"]:
@@ -407,18 +556,34 @@ class MessageRouter:
         if not text:
             text = IMAGE_ONLY_PLACEHOLDER
 
-        # Системные сообщения тикет-бота.
+        # Системные сообщения и макросы тикет-бота (Sinus Tikets и др.).
         if message.author.bot:
             if is_ticket_close_notification(text):
                 store.remember_processed(state, message.id)
+                store.mark_dirty()
                 logger.info("Уведомление о закрытии тикета пропущено | channel=%s", ch_label)
+                return
+            if is_ticket_system_ignore(text):
+                store.remember_processed(state, message.id)
+                if is_ticket_opening_message(text):
+                    state["ticket_opening_handled"] = True
+                store.mark_dirty()
+                logger.info("Служебное приветствие/макрос тикет-бота пропущено | channel=%s", ch_label)
                 return
             if is_ticket_opening_message(text):
                 if state["ticket_opening_handled"]:
                     store.remember_processed(state, message.id)
+                    store.mark_dirty()
                     return
                 state["ticket_opening_handled"] = True
                 store.mark_dirty()
+            else:
+                # Любое сообщение стороннего бота без маркера открытия тикета —
+                # это служебная панель или макрос модератора, отвечать на него нельзя даже после рестарта.
+                store.remember_processed(state, message.id)
+                store.mark_dirty()
+                logger.info("Служебное сообщение стороннего бота/макрос пропущено | channel=%s", ch_label)
+                return
 
         logger.info(
             "Сообщение принято | channel=%s | author=%s | preview=%s",
@@ -440,10 +605,21 @@ class MessageRouter:
             logger.info("Бот выключен в канале, ответ не отправлен | channel=%s", ch_label)
             return
 
+        pre_intake = intake.parse_ticket_message(
+            text, channel_name=ch_name, has_images=bool(image_urls)
+        )
+        if pre_intake.facts:
+            store.update_facts(
+                state,
+                pre_intake.facts,
+                source="ticket_header" if pre_intake.is_opening_form else "user_message",
+            )
+        clean_pre_text = pre_intake.clean_question or text
+
         transfer_reason = None
-        if is_user_human_transfer(text):
+        if is_user_human_transfer(clean_pre_text):
             transfer_reason = "phrase"
-        elif should_force_human_transfer(text):
+        elif should_force_human_transfer(clean_pre_text):
             transfer_reason = "forced_keyword"
 
         if transfer_reason is None and not message.author.bot and user_flood_detected(state):
@@ -461,12 +637,15 @@ class MessageRouter:
         if state["human_mode"]:
             logger.info("Канал в режиме передачи человеку | channel=%s", ch_label)
             self.cancel_debounce(state)
+            state["queued_followups"] = []
             await moderate_ping_spam(message, state)
             store.mark_dirty()
             return
 
         if not self.bot_has_required_role(message.guild):
-            guild_cfg = settings.get_guild_config(getattr(message.guild, "id", None) if message.guild else None)
+            guild_cfg = settings.get_guild_config(
+                getattr(message.guild, "id", None) if message.guild else None
+            )
             logger.info(
                 "У бота нет требуемой роли | channel=%s | required=%s",
                 ch_label,
@@ -476,6 +655,12 @@ class MessageRouter:
 
         if transfer_reason is not None:
             await self._handle_transfer_request(message, state, text, transfer_reason)
+            return
+
+        if not message.author.bot and not image_urls and is_chitchat_or_thanks(text):
+            self.cancel_debounce(state)
+            state["queued_followups"] = []
+            logger.info("Пропуск короткой благодарности/реакции (отмена буфера) | channel=%s", ch_label)
             return
 
         if self.queue_message(message.channel, state, text, image_urls, message.author.bot):

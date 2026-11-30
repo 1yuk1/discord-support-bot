@@ -25,6 +25,52 @@ TICKET_OPENING_MARKERS: tuple[str, ...] = (
     "создал(а) новый тикет",
 )
 
+# Системные приветствия/уведомления и служебные макросы тикет-бота без вопроса игрока —
+# на них никогда не нужно тратить вызов AI (даже если бот перезапускался посреди тикета).
+TICKET_BOT_IGNORE_MARKERS: tuple[str, ...] = (
+    "welcome support will be with you shortly",
+    "to close this press the close button",
+    "ticket closed by",
+    "transcript saved",
+    "можно ли закрыть этот тикет",
+    "хочет закрыть этот тикет",
+    "укажите данные ниже чтобы доказать владение аккаунтом",
+    "диагностика через tracert",
+    "диагностика сети (wireshark + tracert)",
+    "вы указали не ту категорию тикета",
+)
+
+# Автоинструкции, которые сам тикет-бот шлёт при открытии донат-тикета:
+# если внутри нет заполненного поля с проблемой игрока, дублировать их не нужно.
+TICKET_AUTO_INSTRUCTION_MARKERS: tuple[str, ...] = (
+    "чтобы задонатить на наш сервер из другой страны используй сервис",
+    "если твой платёж не проходит даже через бусти",
+)
+
+# Короткие сообщения благодарности/подтверждения (без знака вопроса), на которые
+# не стоит тратить полноценный вызов AI.
+CHITCHAT_THANKS_PHRASES = frozenset({
+    "спасибо", "спасибо большое", "огромное спасибо", "спс", "спс большое",
+    "благодарю", "спасибо за помощь", "спасибо бот", "спс бот",
+    "понял", "понял спасибо", "понятно", "ясно", "пон", "ладно",
+    "хорошо", "хорошо спасибо", "ок спасибо", "окей спасибо",
+    "thanks", "thank you", "thx", "ty", "ok thanks", "got it",
+})
+
+# Однословные тематические запросы, для которых RAG ОБЯЗАТЕЛЬНО должен работать.
+SINGLE_WORD_SEARCH_ALLOWLIST = frozenset({
+    "донат", "бусти", "boosty", "приват", "приваты", "регион", "вайп",
+    "клан", "кланы", "крафт", "крафты", "войс", "voice", "plasmo",
+    "пинг", "лаги", "бедрок", "bedrock", "правила", "шахта", "квесты",
+    "префикс", "титул", "титулы", "дуэли", "кейсы", "леденцы", "шарды",
+    "тотем", "тотемы", "моды", "сайт", "айпи", "ip", "версия", "версии",
+    "капча", "проверка", "телеграм", "telegram", "вк", "привязка",
+    "отвязка", "пароль", "разбан", "размут", "компенсация", "заказы",
+    "скупщик", "спавнеры", "данжи", "венки", "ивенты", "копилка",
+    "динамиты", "границы", "гарант", "медиа", "хелпер", "модер",
+    "перенос", "прайс", "цены", "кастом", "custom", "трассировка", "tracert",
+})
+
 # ── Тривиальные сообщения ────────────────────────────────────────────────────
 # 1-3 «не-буквенных» символа: ??, !!!, +, -
 _TRIVIAL_NONWORD_RE = re.compile(r"^[\W_]{1,3}$", re.UNICODE)
@@ -73,6 +119,110 @@ def is_ticket_opening_message(text: str) -> bool:
     return _contains_any(text, TICKET_OPENING_MARKERS)
 
 
+def is_ticket_system_ignore(text: str) -> bool:
+    """True для служебных приветствий и автоинструкций тикет-бота без вопроса игрока."""
+    if not text:
+        return True
+    if _contains_any(text, TICKET_BOT_IGNORE_MARKERS):
+        return True
+    if _contains_any(text, TICKET_AUTO_INSTRUCTION_MARKERS):
+        # Если в сообщении нет заполненного поля с описанием проблемы игрока —
+        # это чистая автоинструкция тикет-бота (например, про Boosty), дублировать её незачем.
+        lowered = text.lower()
+        if (
+            "что случилось?" not in lowered
+            and "опишите проблему" not in lowered
+            and "опишите вашу проблему" not in lowered
+        ):
+            return True
+    return False
+
+
+def is_chitchat_or_thanks(text: str) -> bool:
+    """Короткая благодарность/реакция без вопроса, на которую не нужно тратить LLM."""
+    if not text or "?" in text:
+        return False
+    cleaned = re.sub(r"[^\w\s]", " ", text.lower())
+    normalized = " ".join(cleaned.split()).strip()
+    if not normalized:
+        return False
+    if normalized in CHITCHAT_THANKS_PHRASES:
+        return True
+    # Например "спасибо бот михаил" / "спасибо огромное!"
+    words = normalized.split()
+    if len(words) <= 3 and words[0] in ("спасибо", "спс", "благодарю", "thanks", "thx"):
+        return True
+    return False
+
+
+_TICKET_BOILERPLATE_PATTERNS = (
+    re.compile(r"^,?\s*создал(?:\(а\))?\s+новый\s+тикет\b", re.IGNORECASE),
+    re.compile(r"привет,?\s*ожидай\s+ответа\s+от\s+(?:администрации|модерации|хелперов)\.?", re.IGNORECASE),
+    re.compile(r"не\s+нужно\s+пинговать\s+администраторов,?\s*модераторов\s+или\s+хелперов\.?", re.IGNORECASE),
+    re.compile(r"прикрепите\s+чеки\s+донатов[^.\n]*\.?", re.IGNORECASE),
+    re.compile(r"всё\s+это\s+сможет\s+подтвердить\s+факт\s+владения\s+аккаунтом\.?", re.IGNORECASE),
+    re.compile(r"\*?приложите\s+фото[\\/]видео\s+позже\*?", re.IGNORECASE),
+    re.compile(r"жалобы\s+на\s+игроков\s+и\s+обжалование\s+банов\s+пишутся\s+в\s+другую\s+категорию\.?", re.IGNORECASE),
+    re.compile(r"привет,?\s*чтобы\s+задонатить\s+на\s+наш\s+сервер\s+из\s+другой\s+страны\s+используй\s+сервис\s*-\s*\S+", re.IGNORECASE),
+    re.compile(r"если\s+твой\s+плат[её]ж\s+не\s+проходит\s+даже\s+через\s+бусти[^.\n]*\.?", re.IGNORECASE),
+)
+
+_BEDROCK_FIELD_RE = re.compile(
+    r"bedrock\s*edition\s*\(телефонное\s+издание\)\s*\?\s*да[\\/]нет\s*([^\n]*)",
+    re.IGNORECASE,
+)
+_MODE_FIELD_RE = re.compile(
+    r"на\s+каком\s+режиме\s+играете\?\s*lite1-3\s*\|\s*prac\s*([^\n]*)",
+    re.IGNORECASE,
+)
+
+
+def extract_ticket_problem_text(text: str) -> str:
+    """Очищает шаблонную форму тикет-бота, оставляя суть вопроса игрока.
+
+    Используется перед поиском в RAG (чтобы поля вроде 'Bedrock Edition? нет'
+    и 'Прикрепите чеки донатов' не загрязняли вектор запроса и не притягивали
+    нерелевантные статьи how_to_connect / bedrock_support).
+    """
+    if not text:
+        return ""
+
+    # Если это обычное сообщение игрока без формы тикет-бота — возвращаем как есть.
+    lowered = text.lower()
+    is_form = (
+        "создал новый тикет" in lowered
+        or "создал(а) новый тикет" in lowered
+        or "что случилось?" in lowered
+        or "bedrock edition(телефонное издание)" in lowered
+    )
+    if not is_form:
+        return text.strip()
+
+    cleaned = text
+    for pat in _TICKET_BOILERPLATE_PATTERNS:
+        cleaned = pat.sub(" ", cleaned)
+
+    # Поле Bedrock: оставляем упоминание Bedrock ТОЛЬКО если игрок ответил "да".
+    def _bedrock_repl(match: re.Match) -> str:
+        ans = (match.group(1) or "").strip().lower()
+        first_word = ans.split()[0] if ans else ""
+        if first_word in ("да", "yes", "+", "ага", "угу", "телефон", "bedrock", "бедрок"):
+            return "Bedrock Edition (телефон)"
+        return " "
+
+    cleaned = _BEDROCK_FIELD_RE.sub(_bedrock_repl, cleaned)
+    # Убираем шаблонный вопрос про режим (если сам ответ короткий — не загрязняет поиск).
+    cleaned = _MODE_FIELD_RE.sub(" ", cleaned)
+
+    # Убираем пустые заголовки формы ("Ваш никнейм <nick>", "Что случилось?").
+    cleaned = re.sub(r"ваш\s+никнейм\s+\S+", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"что\s+случилось\?", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"[#*]+", " ", cleaned)
+    cleaned = " ".join(cleaned.split()).strip(" ,.-:")
+
+    return cleaned or text.strip()
+
+
 def is_trivial_text(text: str) -> bool:
     """True, если в тексте нет смысловой нагрузки для LLM."""
     if not text:
@@ -94,14 +244,22 @@ def is_short_clarification(text: str) -> bool:
         return True
 
     stripped = text.strip()
-    if stripped.lower() in SHORT_CLARIFICATION_WORDS:
+    lowered = stripped.lower()
+    if lowered in SHORT_CLARIFICATION_WORDS:
         return True
+    # Команды вида /ps, /mine, /link всегда должны идти в RAG.
+    if re.search(r"/[a-zA-Z0-9_]+", stripped):
+        return False
+    # Однословные доменные запросы («донат», «бусти», «вайп», «приват», «ip») — в RAG!
+    tokens = re.findall(r"\w+", lowered)
+    if len(tokens) == 1 and tokens[0] in SINGLE_WORD_SEARCH_ALLOWLIST:
+        return False
     # Голые числа и числа с «+»: ответ на ранее заданный ботом вопрос.
     if re.fullmatch(r"\d{1,4}\+?", stripped):
         return True
     if len(stripped) < 5:
         return True
-    meaningful_words = [word for word in re.findall(r"\w+", stripped) if len(word) >= 3]
+    meaningful_words = [word for word in tokens if len(word) >= 3]
     return len(meaningful_words) < 2
 
 

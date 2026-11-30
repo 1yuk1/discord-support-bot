@@ -50,8 +50,9 @@ def channel_cooldown_remaining(state: dict) -> int:
 def is_duplicate_message(state: dict, message_content: str) -> bool:
     """Повтор сообщения в канале.
 
-    Проверяет окно последних сообщений (ловит повтор, между которым влезло
-    чужое сообщение) и строгий «дубль подряд» по таймауту.
+    Проверяет окно последних сообщений с учётом времени (ловит повтор, между которым
+    влезло чужое сообщение, но не блокирует фразу навечно спустя минуты) и строгий
+    «дубль подряд» по таймауту.
     """
     if not settings.RATE_LIMIT_ENABLED or settings.DUPLICATE_CHECK_TIME <= 0:
         return False
@@ -60,17 +61,37 @@ def is_duplicate_message(state: dict, message_content: str) -> bool:
     if not normalized:
         return False
 
+    now = time.time()
+    window = max(settings.DUPLICATE_CHECK_TIME * 6, 30)
+
     recent = state.get("recent_normalized")
-    if recent is not None and normalized in recent:
-        return True
+    if recent is not None:
+        # Очищаем устаревшие записи и сохраняем совместимость со старыми строковыми записями.
+        fresh = []
+        matched = False
+        for entry in recent:
+            if isinstance(entry, tuple) and len(entry) == 2:
+                ts, text_val = entry
+                if now - ts <= window:
+                    fresh.append((ts, text_val))
+                    if text_val == normalized:
+                        matched = True
+            elif isinstance(entry, str):
+                fresh.append((now, entry))
+                if entry == normalized:
+                    matched = True
+        recent.clear()
+        recent.extend(fresh)
+        if matched:
+            return True
 
     last_normalized = normalize_for_dedup(state.get("last_message", ""))
-    elapsed = time.time() - state.get("last_message_time", 0)
+    elapsed = now - state.get("last_message_time", 0)
     if last_normalized == normalized and elapsed < settings.DUPLICATE_CHECK_TIME:
         return True
 
     if recent is not None:
-        recent.append(normalized)
+        recent.append((now, normalized))
     return False
 
 

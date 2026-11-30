@@ -26,14 +26,16 @@ def _fail(message: str) -> "None":
     raise SystemExit(1)
 
 
+_MISSING_SETTINGS_FILE = False
+
+
 def _read_toml(path: Path, required: bool) -> dict:
+    global _MISSING_SETTINGS_FILE
     if not path.exists():
         if required:
-            _fail(
-                f"Файл настроек не найден: {path}\n"
-                "   На сервере он создаётся автоматически из переменных окружения.\n"
-                "   Локально: заполните settings.toml по образцу из README."
-            )
+            # Не роняем интерпретатор в момент import (утилиты/тесты/CLI могут работать
+            # на дефолтах), а проверяем наличие боевого конфига явно в validate_runtime_settings().
+            _MISSING_SETTINGS_FILE = True
         return {}
 
     try:
@@ -83,8 +85,22 @@ def _section(name: str) -> dict:
 def _require(section: str, key: str):
     value = _section(section).get(key)
     if value in (None, ""):
+        if _MISSING_SETTINGS_FILE:
+            return ""
         _fail(f"settings.toml: обязательный параметр [{section}].{key} не задан")
     return value
+
+
+def validate_runtime_settings() -> None:
+    """Проверяет наличие settings.toml и обязательных секретов непосредственно перед запуском бота."""
+    if _MISSING_SETTINGS_FILE and not SETTINGS_PATH.exists():
+        _fail(
+            f"Файл настроек не найден: {SETTINGS_PATH}\n"
+            "   На сервере он создаётся автоматически из переменных окружения.\n"
+            "   Локально: заполните settings.toml по образцу из README."
+        )
+    if not DISCORD_TOKEN:
+        _fail("settings.toml: обязательный параметр [discord].token не задан")
 
 
 def _parse_id_list(value) -> list[int]:
@@ -206,11 +222,13 @@ SEARCH_TOP_K: int = int(_ai_cfg.get("search_top_k", 2))
 AI_REQUEST_TIMEOUT_SECONDS: int = int(_ai_cfg.get("request_timeout_seconds", 90))
 AI_MAX_CONCURRENT_REQUESTS: int = int(_ai_cfg.get("max_concurrent_requests", 2))
 AI_TEMPERATURE: float = float(_ai_cfg.get("temperature", 0.3))
-AI_MAX_TOKENS: int = int(_ai_cfg.get("max_tokens", 4096))
+AI_MAX_TOKENS: int = int(_ai_cfg.get("max_tokens", 1024))
 CIRCUIT_BREAKER_COOLDOWN_SECONDS: int = int(_ai_cfg.get("circuit_breaker_cooldown_seconds", 600))
 CIRCUIT_BREAKER_THRESHOLD: int = int(_ai_cfg.get("circuit_breaker_threshold", 3))
 IMAGE_DOWNLOAD_TIMEOUT_SECONDS: int = int(_ai_cfg.get("image_download_timeout_seconds", 30))
 IMAGE_MAX_BYTES: int = int(_ai_cfg.get("image_max_bytes", 8 * 1024 * 1024))
+IMAGE_MAX_PER_REQUEST: int = int(_ai_cfg.get("image_max_per_request", 2))
+IMAGE_DETAIL: str = str(_ai_cfg.get("image_detail", "auto")).strip().lower()
 
 _openrouter_cfg = _ai_cfg.get("openrouter")
 _openrouter_cfg = _openrouter_cfg if isinstance(_openrouter_cfg, dict) else {}
@@ -220,6 +238,7 @@ OPENROUTER_API_URL: str = _openrouter_cfg.get("api_url", "https://openrouter.ai/
 OPENROUTER_SITE_URL: str = _openrouter_cfg.get("site_url", "")
 OPENROUTER_APP_NAME: str = _openrouter_cfg.get("app_name", "SinusSMP Support Bot")
 OPENROUTER_USE_PROXY: bool = bool(_openrouter_cfg.get("use_proxy", True))
+OPENROUTER_REASONING_EFFORT: str = str(_openrouter_cfg.get("reasoning_effort", "low")).strip().lower()
 
 _fallback_cfg = _ai_cfg.get("fallback")
 _fallback_cfg = _fallback_cfg if isinstance(_fallback_cfg, dict) else {}
@@ -263,6 +282,7 @@ AUTO_UPDATE_CHROMA_DB: bool = bool(_paths_cfg.get("auto_update_chroma_db", True)
 # data/ — то, что бот пишет сам. Автообновление кода этот каталог не трогает,
 # в отличие от knowledge/ и prompts/, которые перезаливаются из репозитория.
 DATA_DIR: str = _as_path(_paths_cfg.get("data"), "data")
+SQLITE_DB_PATH: str = _as_path(_paths_cfg.get("sqlite_db"), "data/bot.db")
 
 # ── Incidents ────────────────────────────────────────────────────────────────
 # Известные проблемы («сервер лежит», «не работает вход»). Живут часы-дни,
@@ -275,7 +295,7 @@ INCIDENTS_FILE: str = _as_path(_incidents_cfg.get("file"), "data/incidents.md")
 _kb_cfg = _section("knowledge")
 CHROMA_COLLECTION_NAME: str = _kb_cfg.get("collection_name", "sinussmp_support")
 CHROMA_DISTANCE_METRIC: str = _kb_cfg.get("distance_metric", "cosine")
-CHROMA_DISTANCE_THRESHOLD: float = float(_kb_cfg.get("distance_threshold", 0.40))
+CHROMA_DISTANCE_THRESHOLD: float = float(_kb_cfg.get("distance_threshold", 0.25))
 ENABLE_HYBRID_SEARCH: bool = bool(_kb_cfg.get("hybrid_search", True))
 EMBEDDING_BATCH_SIZE: int = int(_kb_cfg.get("batch_size", 32))
 # Совместимость векторов: бот отказывается работать с базой, собранной другой
@@ -335,12 +355,23 @@ REMINDER_PING_ROLE_IDS: list[int] = _parse_id_list(_reminders_cfg.get("ping_role
 REMINDER_IDLE_HOURS: float = float(_reminders_cfg.get("idle_hours", 1))
 REMINDER_REPEAT_HOURS: float = float(_reminders_cfg.get("repeat_hours", 6))
 REMINDER_MAX_PER_DAY: int = int(_reminders_cfg.get("max_per_day", 3))
+REMINDER_MAX_CONSECUTIVE: int = int(_reminders_cfg.get("max_consecutive", 3))
+_DEFAULT_REMINDER_SCHEDULE = ["1h", "6h", "1d"]
+_raw_reminder_schedule = _reminders_cfg.get("schedule", _DEFAULT_REMINDER_SCHEDULE)
+try:
+    REMINDER_SCHEDULE: list[timedelta] = (
+        parse_durations_list(_raw_reminder_schedule)
+        if _raw_reminder_schedule not in (None, "", [])
+        else []
+    )
+except Exception:
+    REMINDER_SCHEDULE = parse_durations_list(_DEFAULT_REMINDER_SCHEDULE)
 REMINDER_CHECK_INTERVAL_MINUTES: int = int(_reminders_cfg.get("check_interval_minutes", 10))
 REMINDER_EXCLUDED_CATEGORY_IDS: list[int] = _parse_id_list(
     _reminders_cfg.get("excluded_category_ids")
 )
-# llm — текст пишет модель под конкретный тикет; static — фраза из списка ниже.
-REMINDER_MESSAGE_MODE: str = str(_reminders_cfg.get("message_mode", "llm")).lower()
+# static — заготовленная фраза (0 токенов); llm — текст пишет модель под тикет.
+REMINDER_MESSAGE_MODE: str = str(_reminders_cfg.get("message_mode", "static")).lower()
 REMINDER_HISTORY_LIMIT: int = int(_reminders_cfg.get("history_limit", 25))
 
 # Ночное окно тишины для напоминаний
@@ -395,7 +426,9 @@ class GuildConfig:
     reminder_idle_hours: float = 1.0
     reminder_repeat_hours: float = 6.0
     reminder_max_per_day: int = 3
-    reminder_message_mode: str = "llm"
+    reminder_max_consecutive: int = 3
+    reminder_schedule: list[timedelta] = field(default_factory=list)
+    reminder_message_mode: str = "static"
     reminder_phrases: list[str] = field(default_factory=list)
     quiet_hours_timezone: str = "Europe/Moscow"
     quiet_hours_start: str = "23:00"
@@ -465,6 +498,19 @@ def get_guild_config(guild_id: int | None = None) -> GuildConfig:
     else:
         durations = list(MENTION_TIMEOUT_DURATIONS)
 
+    raw_rem_schedule = pick("reminder_schedule", pick("schedule", None))
+    if raw_rem_schedule is not None:
+        try:
+            rem_schedule = (
+                parse_durations_list(raw_rem_schedule)
+                if raw_rem_schedule not in ("", [])
+                else []
+            )
+        except Exception:
+            rem_schedule = list(REMINDER_SCHEDULE)
+    else:
+        rem_schedule = list(REMINDER_SCHEDULE)
+
     return GuildConfig(
         guild_id=guild_id,
         name=str(pick("name", "")),
@@ -485,6 +531,10 @@ def get_guild_config(guild_id: int | None = None) -> GuildConfig:
         reminder_idle_hours=float(pick("reminder_idle_hours", pick("idle_hours", REMINDER_IDLE_HOURS))),
         reminder_repeat_hours=float(pick("reminder_repeat_hours", pick("repeat_hours", REMINDER_REPEAT_HOURS))),
         reminder_max_per_day=int(pick("reminder_max_per_day", pick("max_per_day", REMINDER_MAX_PER_DAY))),
+        reminder_max_consecutive=int(
+            pick("reminder_max_consecutive", pick("max_consecutive", REMINDER_MAX_CONSECUTIVE))
+        ),
+        reminder_schedule=rem_schedule,
         reminder_message_mode=str(pick("reminder_message_mode", pick("message_mode", REMINDER_MESSAGE_MODE))).lower(),
         reminder_phrases=pick("reminder_phrases", pick("phrases", REMINDER_PHRASES)) or _DEFAULT_REMINDER_PHRASES,
         quiet_hours_timezone=str(pick("quiet_hours_timezone", QUIET_HOURS_TIMEZONE)).strip(),
@@ -522,6 +572,19 @@ def reminder_config_for(category_id, guild_id: int | None = None) -> dict:
     if not staff_roles:
         staff_roles = list(guild_cfg.staff_role_ids or IGNORED_ROLE_IDS)
 
+    raw_cat_schedule = pick("schedule", None)
+    if raw_cat_schedule is not None:
+        try:
+            cat_schedule = (
+                parse_durations_list(raw_cat_schedule)
+                if raw_cat_schedule not in ("", [])
+                else []
+            )
+        except Exception:
+            cat_schedule = list(guild_cfg.reminder_schedule)
+    else:
+        cat_schedule = list(guild_cfg.reminder_schedule)
+
     return {
         "enabled": bool(pick("enabled", guild_cfg.reminders_enabled)),
         "staff_role_ids": staff_roles,
@@ -529,6 +592,8 @@ def reminder_config_for(category_id, guild_id: int | None = None) -> dict:
         "idle_hours": float(pick("idle_hours", guild_cfg.reminder_idle_hours)),
         "repeat_hours": float(pick("repeat_hours", guild_cfg.reminder_repeat_hours)),
         "max_per_day": int(pick("max_per_day", guild_cfg.reminder_max_per_day)),
+        "max_consecutive": int(pick("max_consecutive", guild_cfg.reminder_max_consecutive)),
+        "schedule": cat_schedule,
         "message_mode": str(pick("message_mode", guild_cfg.reminder_message_mode)).lower(),
         "phrases": pick("phrases", guild_cfg.reminder_phrases) or _DEFAULT_REMINDER_PHRASES,
         "quiet_hours_timezone": str(pick("quiet_hours_timezone", guild_cfg.quiet_hours_timezone)).strip(),
@@ -577,6 +642,14 @@ TEMPLATE_VARS: dict[str, str] = {
     "SERVER_BOOSTY_URL": SERVER_BOOSTY_URL,
 }
 
+# ── Internal Server API (read-only, off by default) ─────────────────────────
+_server_api_cfg = _section("server_api")
+SERVER_API_ENABLED: bool = bool(_server_api_cfg.get("enabled", False))
+SERVER_API_URL: str = str(_server_api_cfg.get("url", "")).strip()
+SERVER_API_KEY: str = str(_server_api_cfg.get("api_key", "")).strip()
+SERVER_API_USE_PROXY: bool = bool(_server_api_cfg.get("use_proxy", False))
+SERVER_API_TIMEOUT_SECONDS: float = float(_server_api_cfg.get("timeout_seconds", 5.0))
+
 # ── Runtime state ────────────────────────────────────────────────────────────
 _state_cfg = _section("state")
 STATE_SNAPSHOT_FILE: str = _as_path(
@@ -595,10 +668,12 @@ STATE_TTL_SECONDS: int = int(_state_cfg.get("ttl_seconds", 7 * 24 * 60 * 60))
 # Формат: (имя переменной, секция, ключ, преобразователь, значение по умолчанию)
 _HOT_RELOADABLE: tuple[tuple, ...] = (
     ("AI_TEMPERATURE", "ai", "temperature", float, 0.3),
-    ("AI_MAX_TOKENS", "ai", "max_tokens", int, 4096),
+    ("AI_MAX_TOKENS", "ai", "max_tokens", int, 1024),
     ("AI_REQUEST_TIMEOUT_SECONDS", "ai", "request_timeout_seconds", int, 90),
     ("SEARCH_TOP_K", "ai", "search_top_k", int, 2),
     ("IMAGE_MAX_BYTES", "ai", "image_max_bytes", int, 8 * 1024 * 1024),
+    ("IMAGE_MAX_PER_REQUEST", "ai", "image_max_per_request", int, 2),
+    ("IMAGE_DETAIL", "ai", "image_detail", lambda v: str(v).strip().lower(), "auto"),
     ("IMAGE_DOWNLOAD_TIMEOUT_SECONDS", "ai", "image_download_timeout_seconds", int, 30),
 
     ("TICKET_CATEGORY_IDS", "discord", "ticket_category_ids", _parse_id_list, []),
@@ -627,6 +702,16 @@ _HOT_RELOADABLE: tuple[tuple, ...] = (
     ("REMINDER_IDLE_HOURS", "reminders", "idle_hours", float, 1.0),
     ("REMINDER_REPEAT_HOURS", "reminders", "repeat_hours", float, 6.0),
     ("REMINDER_MAX_PER_DAY", "reminders", "max_per_day", int, 3),
+    ("REMINDER_MAX_CONSECUTIVE", "reminders", "max_consecutive", int, 3),
+    ("REMINDER_SCHEDULE", "reminders", "schedule", parse_durations_list, parse_durations_list(_DEFAULT_REMINDER_SCHEDULE)),
+    ("REMINDER_MESSAGE_MODE", "reminders", "message_mode", lambda v: str(v).lower(), "static"),
+    (
+        "REMINDER_PHRASES",
+        "reminders",
+        "phrases",
+        lambda v: [str(p).strip() for p in (v if isinstance(v, list) else []) if str(p).strip()] or _DEFAULT_REMINDER_PHRASES,
+        _DEFAULT_REMINDER_PHRASES,
+    ),
     ("REMINDER_HISTORY_LIMIT", "reminders", "history_limit", int, 25),
     (
         "REMINDER_EXCLUDED_CATEGORY_IDS",
@@ -648,10 +733,9 @@ _HOT_RELOADABLE: tuple[tuple, ...] = (
 
     ("INCIDENTS_ENABLED", "incidents", "enabled", bool, True),
 
-    ("CHROMA_DISTANCE_THRESHOLD", "knowledge", "distance_threshold", float, 0.40),
+    ("CHROMA_DISTANCE_THRESHOLD", "knowledge", "distance_threshold", float, 0.25),
     ("ENABLE_HYBRID_SEARCH", "knowledge", "hybrid_search", bool, True),
 
-    ("AI_MAX_TOKENS", "ai", "max_tokens", int, 4096),
     ("CIRCUIT_BREAKER_COOLDOWN_SECONDS", "ai", "circuit_breaker_cooldown_seconds", int, 600),
     ("CIRCUIT_BREAKER_THRESHOLD", "ai", "circuit_breaker_threshold", int, 3),
 
@@ -750,6 +834,11 @@ def reload() -> dict[str, tuple]:
     if new_model and new_model != OPENROUTER_MODEL:
         changes["OPENROUTER_MODEL"] = (OPENROUTER_MODEL, new_model)
         module["OPENROUTER_MODEL"] = new_model
+
+    new_reasoning = str(fresh_model.get("reasoning_effort", OPENROUTER_REASONING_EFFORT) or "").strip().lower()
+    if new_reasoning != OPENROUTER_REASONING_EFFORT:
+        changes["OPENROUTER_REASONING_EFFORT"] = (OPENROUTER_REASONING_EFFORT, new_reasoning)
+        module["OPENROUTER_REASONING_EFFORT"] = new_reasoning
 
     _cfg = merged
     return changes
