@@ -208,3 +208,9 @@ def test_prompt_block_empty_when_disabled(monkeypatch):
     incidents.add("Сервер лежит", "Чиним.")
     monkeypatch.setattr(settings, "INCIDENTS_ENABLED", False)
     assert incidents.prompt_block() == ""
+
+
+def test_incident_body_headings_round_trip():
+    from bot.incidents import Incident, parse, render
+    item = Incident("maintenance", "Работы", "Начало\n## Расписание\nВечером")
+    assert parse(render([item])) == [item]

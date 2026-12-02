@@ -120,13 +120,13 @@ def str_list(name: str, default: list[str]) -> str:
 REQUIRED_VARS = (
     ("DISCORD_TOKEN", "YOUR_DISCORD_TOKEN"),
     ("OPENROUTER_API_KEY", "YOUR_OPENROUTER_API_KEY"),
+    ("OPENROUTER_MODEL", "YOUR_OPENROUTER_MODEL"),
 )
 
 # Переменные, которые бот умеет читать. Нужны только для диагностики:
 # показываем, что панель вообще передала в контейнер.
 KNOWN_OPTIONAL_VARS = (
     "SETTINGS_FORCE_REGENERATE",
-    "OPENROUTER_MODEL",
     "FALLBACK_AI_ENABLED",
     "FALLBACK_AI_API_KEY",
     "FALLBACK_AI_MODEL",
@@ -235,7 +235,7 @@ circuit_breaker_threshold = {integer("CIRCUIT_BREAKER_THRESHOLD", 3)}
 
 [ai.openrouter]
 api_key = {quote(api_key)}
-model = {quote(env("OPENROUTER_MODEL", "mimo-2.5-pro"))}
+model = {quote(env("OPENROUTER_MODEL"))}
 api_url = {quote(env("OPENROUTER_API_URL", "https://openrouter.ai/api/v1"))}
 site_url = {quote(env("OPENROUTER_SITE_URL"))}
 app_name = {quote(env("OPENROUTER_APP_NAME", "SinusSMP Support Bot"))}

@@ -20,6 +20,7 @@ SCRIPT = REPO_ROOT / "scripts" / "generate_settings.py"
 BASE_ENV = {
     "DISCORD_TOKEN": "test-token",
     "OPENROUTER_API_KEY": "test-key",
+    "OPENROUTER_MODEL": "test-model",
     "SYSTEMROOT": "C:\\Windows",
     "PATH": str(Path(sys.executable).parent),
 }
@@ -302,3 +303,9 @@ def test_broken_existing_file_fails_loudly(tmp_path):
     )
     assert result.returncode == 1
     assert "синтаксическую ошибку" in result.stderr
+
+
+def test_missing_model_stops_before_writing_config(tmp_path):
+    with pytest.raises(AssertionError, match="OPENROUTER_MODEL"):
+        generate(tmp_path, OPENROUTER_MODEL="")
+    assert not (tmp_path / "settings.toml").exists()
