@@ -434,7 +434,6 @@ class ReminderService:
         from bot.state import store
 
         excluded = set(settings.REMINDER_EXCLUDED_CATEGORY_IDS)
-        ticket_categories = set(settings.TICKET_CATEGORY_IDS)
         sent = 0
 
         for channel_id, state in list(store.items()):
@@ -447,8 +446,8 @@ class ReminderService:
             guild_cfg = settings.get_guild_config(guild_id)
 
             category_id = getattr(channel, "category_id", None)
-            allowed_cats = guild_cfg.ticket_category_ids or list(ticket_categories)
-            excluded_cats = guild_cfg.excluded_category_ids or list(excluded)
+            allowed_cats = guild_cfg.ticket_category_ids
+            excluded_cats = excluded.union(guild_cfg.excluded_category_ids)
             if not is_ticket_channel_allowed(channel, allowed_cats, excluded_cats):
                 continue
 
@@ -499,6 +498,8 @@ class ReminderService:
                 return False
 
         text = await self._build_text(channel, config)
+        if state.get("reminders_disabled") or waiting_since(state) != started:
+            return False
         content = format_reminder(text, valid_role_ids)
         message = await send_reminder(channel, content, valid_role_ids)
         if message is None:

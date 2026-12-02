@@ -485,7 +485,7 @@ def get_guild_config(guild_id: int | None = None) -> GuildConfig:
     # Категории
     whitelist_cats = _parse_id_list(pick("ticket_category_ids", TICKET_CATEGORY_IDS))
     blacklist_cats = _parse_id_list(
-        pick("excluded_category_ids", TICKET_EXCLUDED_CATEGORY_IDS or REMINDER_EXCLUDED_CATEGORY_IDS)
+        pick("excluded_category_ids", TICKET_EXCLUDED_CATEGORY_IDS)
     )
 
     # Длительности таймаутов
@@ -775,7 +775,7 @@ def reload() -> dict[str, tuple]:
             f"{SETTINGS_PATH.name} не прочитан или пуст — прежние настройки сохранены"
         )
 
-    override = _read_toml(OVERRIDE_PATH, required=False)
+    override = tomllib.loads(OVERRIDE_PATH.read_text(encoding="utf-8-sig")) if OVERRIDE_PATH.exists() else {}
     merged = _deep_merge(fresh, override) if override else fresh
 
     module = globals()
@@ -785,8 +785,19 @@ def reload() -> dict[str, tuple]:
         value = merged.get(name)
         return value if isinstance(value, dict) else {}
 
+    legacy_keys = {
+        "TICKET_CATEGORY_IDS": "ticket_category_id",
+        "TICKET_EXCLUDED_CATEGORY_IDS": "ticket_excluded_category_ids",
+        "BOT_ROLE_IDS": "bot_role_id",
+    }
     for variable, section_name, key, converter, default in _HOT_RELOADABLE:
-        raw = section_of(section_name).get(key, default)
+        values = section_of(section_name)
+        fallback = default
+        if variable in legacy_keys:
+            fallback = values.get(legacy_keys[variable], default)
+        if variable in ("ADMIN_ROLE_IDS", "ADMIN_USER_IDS"):
+            fallback = section_of("discord").get("admin_" + key, default)
+        raw = values.get(key, fallback)
         try:
             value = converter(raw) if raw is not None else default
         except (TypeError, ValueError):

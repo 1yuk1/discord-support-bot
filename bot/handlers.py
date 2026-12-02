@@ -76,7 +76,7 @@ class MessageRouter:
         guild = getattr(channel, "guild", None)
         guild_id = getattr(guild, "id", None)
         guild_cfg = settings.get_guild_config(guild_id)
-        allowed_cats = guild_cfg.ticket_category_ids or list(self._ticket_categories)
+        allowed_cats = guild_cfg.ticket_category_ids
         return is_ticket_channel_allowed(
             channel,
             allowed_category_ids=allowed_cats,
