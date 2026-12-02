@@ -120,13 +120,21 @@ def test_disabled_auto_update_exits_with_code_2(indexer_environment, monkeypatch
     assert exc_info.value.code == 2
 
 
-def test_synonym_conflicts_reported(indexer_environment, capsys):
+def test_synonym_conflicts_reported(indexer_environment, monkeypatch, capsys):
     """Отчёт должен предупреждать о синонимах, ведущих в несколько блоков."""
     import indexer
 
+    knowledge_dir = indexer_environment / "knowledge"
+    knowledge_dir.mkdir()
+    (knowledge_dir / "guide.md").write_text(
+        "## First\n<!-- synonyms: общий запрос -->\nПервый ответ.\n\n"
+        "## Second\n<!-- synonyms: общий запрос -->\nВторой ответ.\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(settings, "KNOWLEDGE_DIR", str(knowledge_dir))
     indexer.main()
     output = capsys.readouterr().out
 
     assert "По категориям:" in output
-    # В реальной базе такие конфликты есть, отчёт обязан их показать.
     assert "ведут в несколько блоков" in output
+    assert "'общий запрос' -> guide_first, guide_second" in output
