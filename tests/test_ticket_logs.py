@@ -13,6 +13,7 @@ from bot import settings, ticket_logs
 
 @pytest.fixture
 def log_dirs(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "SQLITE_DB_PATH", str(tmp_path / "tickets.db"))
     active = tmp_path / "active"
     archive = tmp_path / "archives"
     active.mkdir()
@@ -174,3 +175,27 @@ def test_safety_net_disabled(log_dirs, monkeypatch):
 
     ticket_logs.archive_orphaned_logs()
     assert log_path.exists()
+
+
+def test_archive_keeps_database_entries_after_json_write_failure(log_dirs, monkeypatch):
+    channel = make_channel()
+    ticket_logs.append_entry(channel, 1, "player", "first")
+    with monkeypatch.context() as patch:
+        patch.setattr(ticket_logs, "save_log", lambda *args: None)
+        ticket_logs.append_entry(channel, 1, "player", "second")
+    ticket_logs.archive_closed_ticket(channel)
+    with zipfile.ZipFile(next(log_dirs.archive.rglob("*.zip"))) as archive:
+        entries = json.loads(archive.read("ticket-555.json"))
+    assert [entry["message"] for entry in entries] == ["first", "second"]
+
+
+def test_parallel_ticket_closures_share_archive(log_dirs):
+    from concurrent.futures import ThreadPoolExecutor
+    channels = [make_channel(i) for i in range(100, 108)]
+    for channel in channels:
+        ticket_logs.append_entry(channel, 1, "player", "question")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(ticket_logs.archive_closed_ticket, channels))
+    with zipfile.ZipFile(next(log_dirs.archive.rglob("*.zip"))) as archive:
+        assert sorted(archive.namelist()) == [f"ticket-{ch.id}.json" for ch in channels]
+        assert archive.testzip() is None
