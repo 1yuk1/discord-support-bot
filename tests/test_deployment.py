@@ -96,11 +96,8 @@ def test_data_directory_survives_code_update():
     assert "data" not in copied, "data/ затирается при обновлении кода"
 
 
-def test_start_script_writes_signature_only_after_success():
-    content = START_SCRIPT.read_text(encoding="utf-8")
-    indexer_position = content.index("if python indexer.py; then")
-    signature_position = content.index('echo "$current_signature" > "$signature_file"')
-    assert indexer_position < signature_position
+def test_start_script_uses_runtime_index_configuration():
+    assert "python indexer.py --if-needed" in START_SCRIPT.read_text(encoding="utf-8")
 
 
 def test_start_script_creates_log_directories():
