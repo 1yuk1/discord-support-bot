@@ -143,10 +143,7 @@ class MessageRouter:
         return merged_text, images, author_is_bot
 
     def queue_message(self, channel, state: dict, text: str, image_urls, author_is_bot, message_id=None) -> bool:
-        """Кладёт сообщение в буфер склейки. False — склейка отключена."""
-        if settings.MESSAGE_DEBOUNCE_SECONDS <= 0:
-            return False
-
+        """Сохраняет входящее сообщение. False — требуется немедленная обработка."""
         part = {
             "text": text,
             "image_urls": list(image_urls or []),
@@ -156,6 +153,8 @@ class MessageRouter:
             if not store.storage.enqueue_question(channel.id, message_id, part):
                 return True
             part["source_ids"] = [message_id]
+        if settings.MESSAGE_DEBOUNCE_SECONDS <= 0:
+            return False
         self._schedule_part(channel, state, part)
         return True
 
@@ -699,5 +698,5 @@ class MessageRouter:
             return
 
         await self.run_ai_reply(
-            message.channel, state, text, image_urls, message.author.bot
+            message.channel, state, text, image_urls, message.author.bot, [message.id]
         )
