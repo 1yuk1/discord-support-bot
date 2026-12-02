@@ -81,6 +81,7 @@ def save_model_to_settings(model_name: str) -> None:
 
 
 def _do_stop(channel, author) -> str:
+    store.storage.finish_questions(channel.id)
     state = store.get_or_create(channel.id)
 
     if state.get("bot_disabled"):

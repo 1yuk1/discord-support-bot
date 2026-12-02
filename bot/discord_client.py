@@ -44,7 +44,7 @@ async def safe_send(channel, content) -> "discord.Message | None":
                         channel_id=channel_id,
                         content_preview=chunk[:200],
                     )
-                    return sent_message
+                    return None
                 logger.warning(
                     "Временная ошибка отправки, повтор | attempt=%s | channel_id=%s | error=%s",
                     attempt,
@@ -58,7 +58,7 @@ async def safe_send(channel, content) -> "discord.Message | None":
                     channel_id=channel_id,
                     content_preview=chunk[:200],
                 )
-                return sent_message
+                return None
 
     return sent_message
 

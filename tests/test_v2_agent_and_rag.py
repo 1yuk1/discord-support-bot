@@ -147,13 +147,18 @@ def test_policy_lifecycle_collect_info_then_escalate():
     )
     assert status1 == "COLLECTING_INFO"
 
-    # Шаг 3 (достигнут потолок MAX_COLLECT_STEPS): переводим человеку, не мучая игрока бесконечно
+    _, last_question = policy.decide_post_turn_transition(
+        clean_question="чека нет", matched_metas=meta, parsed_output=out_step,
+        known_facts={"nickname": "Ar1ma"}, collect_step_count=policy.MAX_COLLECT_STEPS - 1,
+    )
+    assert last_question == "COLLECTING_INFO"
+    # После последнего разрешённого уточнения передаём тикет сотруднику.
     reply3, status3 = policy.decide_post_turn_transition(
         clean_question="чека нет",
         matched_metas=meta,
         parsed_output=out_step,
         known_facts={"nickname": "Ar1ma"},
-        collect_step_count=2,
+        collect_step_count=policy.MAX_COLLECT_STEPS,
     )
     assert status3 == "HUMAN_MODE"
     assert "специалист" in reply3.lower()

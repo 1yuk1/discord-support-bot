@@ -281,7 +281,7 @@ def extract_message_text(message) -> str:
     """Собирает осмысленный текст из сообщения, включая embed-поля."""
     parts: list[str] = []
 
-    content = strip_noise(getattr(message, "content", "") or "")
+    content = "\n".join(filter(None, (strip_noise(line) for line in (getattr(message, "content", "") or "").splitlines())))
     if content and not is_trivial_text(content):
         parts.append(content)
 

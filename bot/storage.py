@@ -51,6 +51,12 @@ CREATE TABLE IF NOT EXISTS tickets (
     history_json TEXT NOT NULL DEFAULT '[]'
 );
 
+CREATE TABLE IF NOT EXISTS pending_questions (
+    message_id INTEGER PRIMARY KEY,
+    channel_id INTEGER NOT NULL,
+    part_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS processed_messages (
     channel_id INTEGER NOT NULL,
     message_id INTEGER NOT NULL,
@@ -348,6 +354,31 @@ class BotStorage:
             return channels, escalations
 
     # ── Записи журнала тикетов ───────────────────────────────────────────────
+    def enqueue_question(self, channel_id: int, message_id: int, part: dict) -> bool:
+        with self._lock, self._connect() as conn:
+            result = conn.execute(
+                "INSERT OR IGNORE INTO pending_questions VALUES (?, ?, ?)",
+                (message_id, channel_id, json.dumps(part, ensure_ascii=False)),
+            )
+            return result.rowcount == 1
+
+    def pending_questions(self):
+        with self._lock:
+            rows = self._connect().execute(
+                "SELECT channel_id, message_id, part_json FROM pending_questions ORDER BY message_id"
+            ).fetchall()
+        return [(row[0], row[1], json.loads(row[2])) for row in rows]
+
+    def finish_questions(self, channel_id: int, message_ids=None) -> None:
+        if message_ids is not None and not message_ids:
+            return
+        with self._lock, self._connect() as conn:
+            if message_ids is None:
+                conn.execute("DELETE FROM pending_questions WHERE channel_id = ?", (channel_id,))
+            else:
+                conn.executemany("DELETE FROM pending_questions WHERE channel_id = ? AND message_id = ?",
+                                 [(channel_id, mid) for mid in message_ids])
+
     def append_ticket_entry(self, entry: dict) -> None:
         with self._lock:
             conn = self._connect()

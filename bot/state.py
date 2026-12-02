@@ -110,6 +110,10 @@ class ConversationStore:
         sqlite_path = getattr(settings, "SQLITE_DB_PATH", None) or (Path(settings.DATA_DIR) / "bot.db")
         return get_storage(sqlite_path)
 
+    @property
+    def storage(self) -> BotStorage:
+        return self._storage()
+
     def __contains__(self, channel_id: int) -> bool:
         return channel_id in self._channels
 
@@ -132,6 +136,8 @@ class ConversationStore:
     def reset(self, channel_id: int) -> dict:
         """Сбрасывает историю и собранные факты, сохраняя ручное отключение и счётчики напоминаний."""
         previous = self._channels.get(channel_id) or {}
+        previous["superseded"] = True
+        self.storage.finish_questions(channel_id)
         state = create_channel_state()
         state["channel_name"] = previous.get("channel_name", "")
         state["bot_disabled"] = bool(previous.get("bot_disabled"))
@@ -149,7 +155,11 @@ class ConversationStore:
     def remove(self, channel_id) -> bool:
         if channel_id is None:
             return False
-        removed = self._channels.pop(channel_id, None) is not None
+        previous = self._channels.pop(channel_id, None)
+        if previous is not None:
+            previous["superseded"] = True
+        self.storage.finish_questions(channel_id)
+        removed = previous is not None
         if removed:
             self.mark_dirty()
         return removed

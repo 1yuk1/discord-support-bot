@@ -47,7 +47,7 @@ def channel_cooldown_remaining(state: dict) -> int:
     return 0
 
 
-def is_duplicate_message(state: dict, message_content: str) -> bool:
+def is_duplicate_message(state: dict, message_content: str, *, remember: bool = True) -> bool:
     """Повтор сообщения в канале.
 
     Проверяет окно последних сообщений с учётом времени (ловит повтор, между которым
@@ -90,7 +90,7 @@ def is_duplicate_message(state: dict, message_content: str) -> bool:
     if last_normalized == normalized and elapsed < settings.DUPLICATE_CHECK_TIME:
         return True
 
-    if recent is not None:
+    if remember and recent is not None:
         recent.append((now, normalized))
     return False
 
