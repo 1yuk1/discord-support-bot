@@ -84,6 +84,16 @@ def _build_httpx_timeout(timeout_seconds: float) -> httpx.Timeout:
     )
 
 
+def _proxy_options(url: str | None, *, asynchronous: bool) -> dict:
+    if url and url.lower().startswith("socks4://"):
+        from httpx_socks import AsyncProxyTransport, SyncProxyTransport
+        transport = AsyncProxyTransport if asynchronous else SyncProxyTransport
+        return {"transport": transport.from_url(url)}
+    if url and url.lower().startswith("socks5h://"):
+        url = "socks5://" + url.split("://", 1)[1]
+    return {"proxy": url}
+
+
 def _create_openai_client(
     api_key: str,
     api_url: str,
@@ -98,7 +108,7 @@ def _create_openai_client(
     httpx_timeout = _build_httpx_timeout(timeout_seconds)
     resolved_proxy = proxy_url if proxy_url is not None else (build_proxy_url() if use_proxy else None)
     if use_proxy and resolved_proxy:
-        http_client = httpx.Client(proxy=resolved_proxy, timeout=httpx_timeout)
+        http_client = httpx.Client(timeout=httpx_timeout, **_proxy_options(resolved_proxy, asynchronous=False))
     else:
         http_client = httpx.Client(timeout=httpx_timeout)
 
@@ -125,7 +135,7 @@ def _create_async_openai_client(
     httpx_timeout = _build_httpx_timeout(timeout_seconds)
     resolved_proxy = proxy_url if proxy_url is not None else (build_proxy_url() if use_proxy else None)
     if use_proxy and resolved_proxy:
-        http_client = httpx.AsyncClient(proxy=resolved_proxy, timeout=httpx_timeout)
+        http_client = httpx.AsyncClient(timeout=httpx_timeout, **_proxy_options(resolved_proxy, asynchronous=True))
     else:
         http_client = httpx.AsyncClient(timeout=httpx_timeout)
 
@@ -427,18 +437,25 @@ def fetch_images_as_base64(image_urls: list[str]) -> list[dict]:
                 with httpx.Client(
                     timeout=settings.IMAGE_DOWNLOAD_TIMEOUT_SECONDS,
                     follow_redirects=True,
-                    proxy=proxy_url,
+                    **_proxy_options(proxy_url, asynchronous=False),
                 ) as client:
-                    response = client.get(url)
-                    response.raise_for_status()
+                    with client.stream("GET", url) as response:
+                        response.raise_for_status()
+                        data = bytearray()
+                        limit = max(settings.IMAGE_MAX_BYTES, _MAX_RAW_DOWNLOAD_BYTES)
+                        for chunk in response.iter_bytes(65536):
+                            if len(data) + len(chunk) > limit:
+                                break
+                            data.extend(chunk)
+                        else:
+                            mime = response.headers.get("content-type", "image/png")
+                            part = _encode_image_part(bytes(data), mime, detail, url)
+                            if part is not None:
+                                content_parts.append(part)
 
                 if proxy_url:
                     proxy.proxy_pool.report_success(proxy_url)
 
-                mime = (response.headers.get("content-type") or "image/png").split(";")[0].strip()
-                part = _encode_image_part(response.content, mime, detail, url)
-                if part is not None:
-                    content_parts.append(part)
                 break
             except Exception as exc:
                 if proxy_url:
@@ -467,18 +484,25 @@ async def fetch_images_as_base64_async(image_urls: list[str]) -> list[dict]:
                 async with httpx.AsyncClient(
                     timeout=settings.IMAGE_DOWNLOAD_TIMEOUT_SECONDS,
                     follow_redirects=True,
-                    proxy=proxy_url,
+                    **_proxy_options(proxy_url, asynchronous=True),
                 ) as client:
-                    response = await client.get(url)
-                    response.raise_for_status()
+                    async with client.stream("GET", url) as response:
+                        response.raise_for_status()
+                        data = bytearray()
+                        limit = max(settings.IMAGE_MAX_BYTES, _MAX_RAW_DOWNLOAD_BYTES)
+                        async for chunk in response.aiter_bytes(65536):
+                            if len(data) + len(chunk) > limit:
+                                break
+                            data.extend(chunk)
+                        else:
+                            mime = response.headers.get("content-type", "image/png")
+                            part = await asyncio.to_thread(_encode_image_part, bytes(data), mime, detail, url)
+                            if part is not None:
+                                content_parts.append(part)
 
                 if proxy_url:
                     proxy.proxy_pool.report_success(proxy_url)
 
-                mime = (response.headers.get("content-type") or "image/png").split(";")[0].strip()
-                part = await asyncio.to_thread(_encode_image_part, response.content, mime, detail, url)
-                if part is not None:
-                    content_parts.append(part)
                 break
             except Exception as exc:
                 if proxy_url:
