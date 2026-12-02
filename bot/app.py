@@ -39,22 +39,28 @@ def _create_bot() -> commands.Bot:
         return commands.Bot(**kwargs)
 
     safe_proxy = active_proxy.split("@")[-1] if "@" in active_proxy else active_proxy
-    is_socks = active_proxy.lower().startswith("socks") or getattr(settings, "PROXY_TYPE", "").lower() in ("socks5", "socks5h", "socks4")
+    if active_proxy.lower().startswith(("http://", "https://")):
+        # discord.py forwards this to aiohttp for both REST and WebSocket requests.
+        kwargs["proxy"] = active_proxy
+        logger.info("Discord подключение через HTTP-прокси: %s", safe_proxy)
+        return commands.Bot(**kwargs)
 
+    connector_url = active_proxy
+    if active_proxy.lower().startswith("socks5h://"):
+        connector_url = "socks5://" + active_proxy.split("://", 1)[1]
     from aiohttp_socks import ProxyConnector
 
     try:
-        kwargs["connector"] = ProxyConnector.from_url(active_proxy)
+        kwargs["connector"] = ProxyConnector.from_url(connector_url, rdns=True)
     except RuntimeError:
         try:
             loop = asyncio.get_event_loop()
         except RuntimeError:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
-        kwargs["connector"] = ProxyConnector.from_url(active_proxy)
+        kwargs["connector"] = ProxyConnector.from_url(connector_url, rdns=True)
 
-    proto_name = "SOCKS" if is_socks else "HTTP"
-    logger.info("Discord подключение через %s-прокси: %s", proto_name, safe_proxy)
+    logger.info("Discord подключение через SOCKS-прокси: %s", safe_proxy)
     return commands.Bot(**kwargs)
 
 
