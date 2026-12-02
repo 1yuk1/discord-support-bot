@@ -290,7 +290,9 @@ class ConversationStore:
             except Exception as exc:
                 log_exception("Не удалось сохранить состояние тикетов в SQLite", exc)
 
-    def load(self, active_channel_ids: set[int] | None = None) -> None:
+    def load(
+        self, active_channel_ids: set[int] | None = None, *, prune_expired: bool = True
+    ) -> None:
         """Загружает состояние из SQLite (при первом запуске мигрируя старые JSON-файлы)."""
         storage = self._storage()
         default_snapshot = (Path(settings.LOGS_PATH) / "conversation_state.json").resolve()
@@ -306,7 +308,7 @@ class ConversationStore:
             channels_data, escalations_data = storage.load_snapshot()
         except Exception as exc:
             log_exception("Не удалось загрузить состояние тикетов из SQLite", exc)
-            return
+            raise
 
         now = time.time()
         restored = human_mode_cnt = disabled_cnt = 0
@@ -316,7 +318,8 @@ class ConversationStore:
             is_live_channel = active_channel_ids is not None and channel_id in active_channel_ids
             # Живой открытый канал в Discord никогда не теряет состояние по TTL!
             if (
-                not is_live_channel
+                prune_expired
+                and not is_live_channel
                 and settings.STATE_TTL_SECONDS > 0
                 and now - last_activity > settings.STATE_TTL_SECONDS
             ):

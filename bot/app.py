@@ -185,8 +185,6 @@ def _register_events(bot: commands.Bot, router: MessageRouter) -> None:
         initialized = True
 
         logger.info("Бот запущен: %s", bot.user)
-        await asyncio.to_thread(store.load, _collect_live_channel_ids(bot))
-
         from bot.commands import set_translator
         await set_translator(bot)
         await _sync_command_tree(bot)
@@ -336,11 +334,18 @@ def run() -> None:
     else:
         logger.info("Прокси выключен")
 
+    state_loaded = False
+
     async def main() -> None:
+        nonlocal state_loaded
         bot = build_application()
-        _install_shutdown_handlers(bot)
         try:
             async with bot:
+                # До READY неизвестно, какие старые каналы ещё открыты.
+                # cleanup_state_loop проверит TTL по списку каналов после подключения.
+                await asyncio.to_thread(store.load, prune_expired=False)
+                state_loaded = True
+                _install_shutdown_handlers(bot)
                 await bot.start(settings.DISCORD_TOKEN)
         except Exception as exc:
             if getattr(settings, "USE_PROXY", False) and getattr(settings, "DISCORD_USE_PROXY", False):
@@ -363,5 +368,5 @@ def run() -> None:
         log_exception("Критическая ошибка работы бота", exc)
         raise
     finally:
-        store.save(force=True)
-        logger.info("Состояние сохранено, бот остановлен")
+        if state_loaded:
+            store.save(force=True)
