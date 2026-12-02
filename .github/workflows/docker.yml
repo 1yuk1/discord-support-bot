@@ -21,12 +21,11 @@ jobs:
           cache: pip
 
       - name: Install test dependencies
-        # Тяжёлые пакеты (torch, chromadb) не нужны: тесты покрывают чистую
-        # логику, а импорты этих модулей подменяются заглушками.
+        # Тесты индексатора используют настоящую ChromaDB с локальным тестовым эмбеддером.
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
-          pip install "discord.py>=2.3,<3" "aiohttp>=3.9" "httpx>=0.25" "Pillow>=10.0"
+          pip install "chromadb>=0.4" "discord.py>=2.3,<3" "aiohttp>=3.9" "httpx[socks]>=0.25" "httpx-socks>=0.13.1" "aiohttp-socks>=0.8.4" "openai>=1" "Pillow>=10.0"
 
       - name: Check bash syntax
         run: |
