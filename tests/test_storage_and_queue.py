@@ -280,7 +280,7 @@ def test_followup_messages_during_ai_generation_are_queued_not_dropped(tmp_path,
     assert len(channel.sent) == 2
 
 
-def test_thanks_cancels_pending_debounce(tmp_path, monkeypatch):
+def test_thanks_preserves_pending_question(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "TICKET_CATEGORY_IDS", [TICKET_CATEGORY])
     monkeypatch.setattr(settings, "IGNORED_ROLE_IDS", [])
     monkeypatch.setattr(settings, "MESSAGE_DEBOUNCE_SECONDS", 0.3)
@@ -295,13 +295,13 @@ def test_thanks_cancels_pending_debounce(tmp_path, monkeypatch):
     channel = FakeChannel(channel_id=8803)
 
     async def scenario():
-        await router.handle_message(FakeMessage("Нету пока проблем", channel=channel))
+        await router.handle_message(FakeMessage("Как получить заказ?", channel=channel))
         await asyncio.sleep(0.05)
         await router.handle_message(FakeMessage("Спасибо", channel=channel))
         await asyncio.sleep(0.35)
 
     asyncio.run(scenario())
-    assert channel.sent == []
+    assert len(channel.sent) == 1
 
 
 # ── 5. Фикс шаблонов Sinus Tikets и безопасный импорт settings ────────────────

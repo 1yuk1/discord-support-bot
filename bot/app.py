@@ -188,6 +188,7 @@ def _register_events(bot: commands.Bot, router: MessageRouter) -> None:
         await asyncio.to_thread(store.load, _collect_live_channel_ids(bot))
 
         from bot.commands import set_translator
+        router.restore_pending()
         await set_translator(bot)
         await _sync_command_tree(bot)
 

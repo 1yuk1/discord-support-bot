@@ -16,7 +16,10 @@ USER_HUMAN_TRANSFER_PHRASES: tuple[str, ...] = (
     "переведи на человека",
     "позови человека",
     "живой человек",
-    "оператор",
+    "позови оператора",
+    "соедини с оператором",
+    "нужен оператор",
+    "хочу оператора",
     "переведи на админа",
     "позови админа",
     "переведи к админу",
@@ -71,7 +74,7 @@ def strip_transfer_tag(text: str) -> str:
     if not text:
         return ""
     cleaned = re.sub(r"\[TRANSFER[A-Z_]*\]?", "", text, flags=re.IGNORECASE)
-    return " ".join(cleaned.split()).strip()
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
 # Узкий предохранитель на экстренные необратимые случаи компрометации аккаунта / базы.
@@ -103,7 +106,7 @@ def _contains_phrase(text: str, phrases: tuple[str, ...]) -> bool:
 
 def is_user_human_transfer(text: str) -> bool:
     """Игрок явно просит перевести на человека."""
-    return _contains_phrase(text, USER_HUMAN_TRANSFER_PHRASES)
+    return bool(re.fullmatch(r"\s*оператор[а]?\s*[?!.]*", text or "", re.I)) or _contains_phrase(text, USER_HUMAN_TRANSFER_PHRASES)
 
 
 def is_llm_human_transfer(text: str) -> bool:

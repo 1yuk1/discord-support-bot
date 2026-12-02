@@ -152,14 +152,17 @@ def parse_agent_response(raw_text: str) -> StructuredAgentOutput:
 
                 return StructuredAgentOutput(
                     reply=clean_reply,
-                    needs_human=bool(payload.get("needs_human")) or is_llm_human_transfer(payload["reply"]),
-                    ready_for_staff=bool(payload.get("ready_for_staff")),
+                    needs_human=(payload.get("needs_human") is True) or is_llm_human_transfer(payload["reply"]),
+                    ready_for_staff=(payload.get("ready_for_staff") is True),
                     extracted_facts=clean_facts,
                     summary_note=summary_note,
                     from_json=True,
                 )
         except json.JSONDecodeError:
             pass
+
+    if candidate.startswith("{"):
+        return StructuredAgentOutput(reply="")
 
     # Текстовый fallback
     has_transfer = is_llm_human_transfer(text)
@@ -350,7 +353,7 @@ def decide_post_turn_transition(
         req_human, checklist = _extract_checklist_from_meta_or_item(governing)
         if req_human:
             missing = compute_missing_checklist(checklist, known_facts, clean_question)
-            if checklist and missing and (collect_step_count + 1) < max_collect_steps and not parsed_output.ready_for_staff:
+            if checklist and missing and collect_step_count < max_collect_steps and not parsed_output.ready_for_staff:
                 return reply, "COLLECTING_INFO"
             if "специалист" not in reply.lower() and "администрац" not in reply.lower():
                 reply = f"{reply}\n\n{TRANSFER_ANSWER}".strip() if reply else TRANSFER_ANSWER

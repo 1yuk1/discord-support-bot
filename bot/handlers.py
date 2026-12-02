@@ -1,6 +1,7 @@
 """Обработка входящих сообщений: фильтры, склейка, очередь канала, вызов AI."""
 
 import asyncio
+from contextlib import AsyncExitStack
 import time
 
 from bot import intake, mention_moderation, policy, reminders, settings, ticket_logs
@@ -27,7 +28,7 @@ from bot.limits import (
     is_duplicate_message,
     user_flood_detected,
 )
-from bot.llm import ERROR_PREFIX, ERROR_TIMEOUT
+from bot.llm import ERROR_GENERIC, ERROR_PREFIX, ERROR_TIMEOUT
 from bot.logging_setup import channel_label, log_exception, logger
 from bot.state import store
 from bot.text_utils import normalize_for_dedup
@@ -141,17 +142,37 @@ class MessageRouter:
             merged_text = IMAGE_ONLY_PLACEHOLDER
         return merged_text, images, author_is_bot
 
-    def queue_message(self, channel, state: dict, text: str, image_urls, author_is_bot) -> bool:
+    def queue_message(self, channel, state: dict, text: str, image_urls, author_is_bot, message_id=None) -> bool:
         """Кладёт сообщение в буфер склейки. False — склейка отключена."""
         if settings.MESSAGE_DEBOUNCE_SECONDS <= 0:
             return False
 
-        state.setdefault("pending_parts", []).append({
+        part = {
             "text": text,
             "image_urls": list(image_urls or []),
             "author_is_bot": bool(author_is_bot),
-        })
+        }
+        if message_id is not None:
+            if not store.storage.enqueue_question(channel.id, message_id, part):
+                return True
+            part["source_ids"] = [message_id]
+        self._schedule_part(channel, state, part)
+        return True
 
+    def restore_pending(self):
+        for channel_id, mid, part in store.storage.pending_questions():
+            channel = self._bot.get_channel(channel_id)
+            if channel is None:
+                continue
+            state = store.get_or_create(channel_id)
+            if state.get("human_mode") or state.get("bot_disabled"):
+                store.storage.finish_questions(channel_id)
+                continue
+            part["source_ids"] = [mid]
+            self._schedule_part(channel, state, part)
+
+    def _schedule_part(self, channel, state, part):
+        state.setdefault("pending_parts", []).append(part)
         task = state.get("debounce_task")
         if task is not None and not task.done():
             task.cancel()
@@ -163,7 +184,6 @@ class MessageRouter:
             len(state["pending_parts"]),
             settings.MESSAGE_DEBOUNCE_SECONDS,
         )
-        return True
 
     async def _debounce_flush(self, channel, state: dict) -> None:
         try:
@@ -191,7 +211,8 @@ class MessageRouter:
             text[:200].replace("\n", " "),
         )
         try:
-            await self.run_ai_reply(channel, state, text, image_urls, author_is_bot)
+            source_ids = [mid for part in parts for mid in part.get("source_ids", [])]
+            await self.run_ai_reply(channel, state, text, image_urls, author_is_bot, source_ids)
         except Exception as exc:
             log_exception(
                 "Необработанная ошибка при обработке склейки",
@@ -246,10 +267,10 @@ class MessageRouter:
                 )
                 return ERROR_TIMEOUT, []
 
-    async def run_ai_reply(self, channel, state: dict, text: str, image_urls, author_is_bot) -> None:
+    async def run_ai_reply(self, channel, state: dict, text: str, image_urls, author_is_bot, source_ids=()) -> None:
         channel_id = getattr(channel, "id", "unknown")
 
-        if state.get("human_mode") or state.get("bot_disabled"):
+        if state.get("superseded") or state.get("human_mode") or state.get("bot_disabled"):
             return
 
         lock = self._get_channel_lock(channel_id)
@@ -258,6 +279,7 @@ class MessageRouter:
                 "text": text,
                 "image_urls": list(image_urls or []),
                 "author_is_bot": bool(author_is_bot),
+                "source_ids": source_ids,
             })
             logger.info(
                 "AI занят в канале — досыл поставлен в очередь (%s шт.) | channel_id=%s",
@@ -273,26 +295,29 @@ class MessageRouter:
             is_followup_turn = False
 
             while True:
-                if state.get("human_mode") or state.get("bot_disabled"):
+                if state.get("superseded") or state.get("human_mode") or state.get("bot_disabled"):
                     state["queued_followups"] = []
                     return
 
                 if not is_followup_turn:
-                    if is_duplicate_message(state, cur_text) and not cur_images:
+                    if is_duplicate_message(state, cur_text, remember=False) and not cur_images:
                         logger.info(
                             "Пропуск дубликата | channel_id=%s | preview=%s",
                             channel_id,
                             cur_text[:200].replace("\n", " "),
                         )
+                        store.storage.finish_questions(channel_id, source_ids)
                         return
 
                     cooldown = channel_cooldown_remaining(state)
                     if cooldown > 0:
-                        await safe_send(channel, COOLDOWN_NOTICE.format(seconds=cooldown))
+                        if await safe_send(channel, COOLDOWN_NOTICE.format(seconds=cooldown)):
+                            store.storage.finish_questions(channel_id, source_ids)
                         return
 
                 if not global_rate_limiter.allow():
-                    await safe_send(channel, GLOBAL_LIMIT_NOTICE)
+                    if await safe_send(channel, GLOBAL_LIMIT_NOTICE):
+                        store.storage.finish_questions(channel_id, source_ids)
                     return
 
                 logger.info(
@@ -320,27 +345,21 @@ class MessageRouter:
                 matched_metas: list[dict] = []
                 history_snapshot = list(state["history"])
                 try:
-                    try:
-                        async with channel.typing():
-                            raw_answer, matched_metas = await self._invoke_agent_answer(
-                                channel_id, state, cur_text, history_snapshot, cur_images
-                            )
-                    except Exception as typing_exc:
-                        if raw_answer is None:
-                            logger.debug(
-                                "Сбой отправки статуса 'typing' в Discord (игнорируется): %s",
-                                typing_exc,
-                            )
-                            raw_answer, matched_metas = await self._invoke_agent_answer(
-                                channel_id, state, cur_text, history_snapshot, cur_images
-                            )
+                    async with AsyncExitStack() as stack:
+                        try:
+                            await stack.enter_async_context(channel.typing())
+                        except Exception as exc:
+                            logger.debug("Индикатор набора недоступен: %s", exc)
+                        raw_answer, matched_metas = await self._invoke_agent_answer(
+                            channel_id, state, cur_text, history_snapshot, cur_images
+                        )
                 except Exception as exc:
                     log_exception("Сбой в run_ai_reply", exc, channel_id=channel_id)
                     raw_answer = ERROR_TIMEOUT
                 finally:
                     state["ai_busy"] = False
 
-                if state.get("human_mode") or state.get("bot_disabled"):
+                if state.get("superseded") or state.get("human_mode") or state.get("bot_disabled"):
                     state["queued_followups"] = []
                     logger.info(
                         "Ответ отменён: канал перешёл в human_mode/bot_disabled во время генерации | channel_id=%s",
@@ -349,6 +368,10 @@ class MessageRouter:
                     return
 
                 is_error = bool(raw_answer) and raw_answer.startswith(ERROR_PREFIX)
+                parsed_out = None if is_error else policy.parse_agent_response(raw_answer or "")
+                if parsed_out is not None and not parsed_out.reply:
+                    is_error = True
+                    raw_answer = ERROR_GENERIC
                 if is_error:
                     clean_answer = raw_answer
                     target_status = state.get("ticket_status", "AUTO_SUPPORT")
@@ -358,7 +381,6 @@ class MessageRouter:
                         raw_answer,
                     )
                 else:
-                    parsed_out = policy.parse_agent_response(raw_answer or "")
                     if parsed_out.extracted_facts:
                         store.update_facts(state, parsed_out.extracted_facts, source="llm_extracted")
                     if parsed_out.summary_note:
@@ -372,7 +394,14 @@ class MessageRouter:
                         collect_step_count=int(state.get("collect_step_count", 0) or 0),
                     )
 
-                await safe_send(channel, clean_answer)
+                if await safe_send(channel, clean_answer) is None:
+                    return
+                if state.get("superseded") or state.get("human_mode") or state.get("bot_disabled"):
+                    return
+                if source_ids:
+                    store.storage.finish_questions(channel_id, source_ids)
+                if not is_error:
+                    is_duplicate_message(state, cur_text)
 
                 state["last_message"] = cur_text
                 state["last_message_time"] = time.time()
@@ -400,6 +429,7 @@ class MessageRouter:
                     break
 
                 state["queued_followups"] = []
+                source_ids = [mid for part in queued for mid in part.get("source_ids", [])]
                 cur_text, cur_images, cur_is_bot = self._merge_parts(queued)
                 if not cur_text and not cur_images:
                     break
@@ -408,6 +438,7 @@ class MessageRouter:
                 is_followup_turn = True
 
     def _activate_human_mode(self, channel, state: dict, reason: str, silent_log: bool = False) -> None:
+        store.storage.finish_questions(channel.id)
         state["human_mode"] = True
         state["ticket_status"] = "HUMAN_MODE"
         state["transfer_reason"] = reason
@@ -436,14 +467,16 @@ class MessageRouter:
         """Просьба о человеке идёт в обход рейтлимитов."""
         self.cancel_debounce(state)
         state["queued_followups"] = []
-        await safe_send(message.channel, TRANSFER_ANSWER)
+        state["human_mode"] = True
+        state["ticket_status"] = "HUMAN_MODE"
+        store.storage.finish_questions(message.channel.id)
+        sent = await safe_send(message.channel, TRANSFER_ANSWER)
 
         now = time.time()
         state["last_message"] = text
         state["last_message_time"] = now
-        state["last_answer_time"] = now
-        state["human_mode"] = True
-        state["ticket_status"] = "HUMAN_MODE"
+        if sent is not None:
+            state["last_answer_time"] = now
         state["transfer_reason"] = reason
         store.mark_dirty()
         store.save(force=True)
@@ -453,11 +486,12 @@ class MessageRouter:
             message.author.id,
             str(message.author),
             text,
-            bot_response=TRANSFER_ANSWER,
+            bot_response=TRANSFER_ANSWER if sent is not None else None,
             is_human_transfer=True,
             transfer_reason=reason,
         )
-        store.append_turn(state, text, TRANSFER_ANSWER, message.author.bot)
+        if sent is not None:
+            store.append_turn(state, text, TRANSFER_ANSWER, message.author.bot)
         logger.info(
             "Тикет передан человеку | channel=%s | reason=%s",
             channel_label(message.channel),
@@ -658,12 +692,10 @@ class MessageRouter:
             return
 
         if not message.author.bot and not image_urls and is_chitchat_or_thanks(text):
-            self.cancel_debounce(state)
-            state["queued_followups"] = []
-            logger.info("Пропуск короткой благодарности/реакции (отмена буфера) | channel=%s", ch_label)
+            logger.info("Пропуск короткой благодарности/реакции | channel=%s", ch_label)
             return
 
-        if self.queue_message(message.channel, state, text, image_urls, message.author.bot):
+        if self.queue_message(message.channel, state, text, image_urls, message.author.bot, message.id):
             return
 
         await self.run_ai_reply(
