@@ -1,0 +1,273 @@
+"""Тесты клиента внутреннего Integration API и его связки с Policy Layer."""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from bot import policy, settings
+from bot.server_api import ServerApiClient, _extract_purchase_criteria, match_product_id
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int, payload=None):
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self):
+        if isinstance(self._payload, Exception):
+            raise self._payload
+        return self._payload
+
+
+def _enable_api(monkeypatch):
+    monkeypatch.setattr(settings, "SERVER_API_ENABLED", True)
+    monkeypatch.setattr(settings, "SERVER_API_URL", "https://api.example.test/v1")
+    monkeypatch.setattr(settings, "SERVER_API_KEY", "test-integration-key")
+    monkeypatch.setattr(settings, "SERVER_API_USE_PROXY", False)
+    monkeypatch.setattr(settings, "SERVER_API_TIMEOUT_SECONDS", 15.0)
+
+
+def test_extract_purchase_criteria_and_catalog_matching():
+    c1 = _extract_purchase_criteria("Вот ID платежа: #1234567890123456789, оплатил вчера")
+    assert c1["paymentId"] == "1234567890123456789"
+    assert isinstance(c1["paymentId"], str)
+
+    # Слова вроде «чек прикрепил» не должны попадать в paymentId
+    c2 = _extract_purchase_criteria("чек прикрепил, оплатил 599 руб 12.12.2026")
+    assert "paymentId" not in c2
+    assert c2["amount"] == 599.0
+    assert c2["date"] == "2026-12-12"
+
+    catalog = [
+        {
+            "productId": 42,
+            "name": "Леденцы",
+            "server": "все",
+            "variations": [
+                {"variationId": 101, "name": "100 леденцов", "amount": 100, "price": 149.0},
+                {"variationId": 102, "name": "500 леденцов", "amount": 500, "price": 599.0},
+            ],
+        },
+        {
+            "productId": 77,
+            "name": "Разбан",
+            "server": "Лайт",
+            "variations": [],
+        },
+    ]
+    assert match_product_id("купил 500 леденцов на сайте", catalog) == 42
+    assert match_product_id("оплатил разбан вчера", catalog) == 77
+    assert match_product_id("привет помогите", catalog) is None
+
+
+def test_whoami_and_punishments_anticheat_and_503(monkeypatch):
+    _enable_api(monkeypatch)
+    calls: list[dict] = []
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, params=None):
+            calls.append({"method": "GET", "url": url, "params": params, "headers": self.kwargs.get("headers")})
+            if url.endswith("/whoami"):
+                return _FakeResponse(200, {"name": "Бот поддержки"})
+            if params and params.get("nick") == "CheaterNick":
+                return _FakeResponse(
+                    200,
+                    {
+                        "nick": "CheaterNick",
+                        "activeBan": {
+                            "type": "BAN",
+                            "reason": "Использование читов",
+                            "issuedBy": "ANTICHEAT",
+                            "issuedAt": "2026-12-11T12:00:00+03:00",
+                            "until": "2027-01-10T12:00:00+03:00",
+                            "permanent": False,
+                        },
+                        "activeMute": None,
+                    },
+                )
+            return _FakeResponse(
+                503,
+                {
+                    "error": "punishments_unavailable",
+                    "message": "Сейчас не удалось проверить наказания.",
+                },
+            )
+
+    monkeypatch.setattr("bot.server_api.httpx.AsyncClient", FakeAsyncClient)
+    client = ServerApiClient(retry_delay_seconds=0.0)
+
+    who = asyncio.run(client.whoami())
+    assert who == {"name": "Бот поддержки"}
+    assert calls[0]["headers"]["X-Api-Key"] == "test-integration-key"
+
+    res_ac = asyncio.run(
+        client.check_punishments("CheaterNick", discord_user_id=1, ticket_header_nick="CheaterNick")
+    )
+    assert res_ac.status == "ok"
+    assert res_ac.recommended_policy == "auto_resolve"
+    assert "античит" in res_ac.prompt_context.lower()
+
+    # Блокировка проверки чужого ника
+    res_foreign = asyncio.run(
+        client.check_punishments("OtherPlayer", discord_user_id=1, ticket_header_nick="CheaterNick")
+    )
+    assert res_foreign.status == "forbidden"
+
+    # 503: один повтор и status=unavailable (никогда не «бана нет»)
+    res_503 = asyncio.run(client.check_punishments("RestartNick", discord_user_id=2))
+    assert res_503.status == "unavailable"
+    assert res_503.recommended_policy == "unavailable"
+
+
+def test_purchase_check_statuses_and_boosty_skip(monkeypatch):
+    _enable_api(monkeypatch)
+    posted_bodies: list[dict] = []
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, params=None):
+            return _FakeResponse(200, [])
+
+        async def post(self, url, json=None):
+            posted_bodies.append(dict(json or {}))
+            pid = (json or {}).get("paymentId")
+            if pid == "1234567890123456789":
+                return _FakeResponse(200, {"result": "FOUND", "matches": [{"status": "WAITING_FOR_PLAYER"}]})
+            if pid == "999999999":
+                return _FakeResponse(
+                    422,
+                    {"error": "nick_mismatch", "message": "Заказ с таким номером есть, но оформлен на другой ник."},
+                )
+            return _FakeResponse(200, {"result": "FOUND", "matches": [{"status": "NEEDS_ADMIN"}]})
+
+    monkeypatch.setattr("bot.server_api.httpx.AsyncClient", FakeAsyncClient)
+    client = ServerApiClient(retry_delay_seconds=0.0)
+
+    # Без критериев — даже не ходит в сеть
+    need = asyncio.run(client.check_purchase(nick="Steve"))
+    assert need.status == "need_criteria"
+    assert need.recommended_policy == "collect_more"
+    assert posted_bodies == []
+
+    # 19-значный paymentId уходит строго строкой; WAITING_FOR_PLAYER -> auto_resolve
+    waiting = asyncio.run(
+        client.inspect_ticket_context(
+            "Оплатил на сайте sinussmp.com, номер платежа 1234567890123456789, не пришёл донат",
+            channel_name="donate-19120",
+            known_facts={"nickname": "Steve"},
+            header_nickname="Steve",
+            discord_user_id=10,
+        )
+    )
+    assert waiting is not None
+    assert waiting.recommended_policy == "auto_resolve"
+    assert posted_bodies[-1] == {"nick": "Steve", "paymentId": "1234567890123456789"}
+
+    # 422 nick_mismatch -> escalate
+    mismatch = asyncio.run(
+        client.check_purchase(nick="Steve", payment_id="999999999", ticket_header_nick="Steve")
+    )
+    assert mismatch.status == "nick_mismatch"
+    assert mismatch.recommended_policy == "escalate"
+
+    # Чисто Boosty-тикет и внутриигровые /order / /ah не дергают /purchases/check сайта
+    boosty_skip = asyncio.run(
+        client.inspect_ticket_context(
+            "Оплатил 100 леденцов через Boosty, вот скрин",
+            channel_name="donate-19110",
+            known_facts={"nickname": "vampir", "payment_method": "boosty"},
+            header_nickname="vampir",
+            discord_user_id=11,
+        )
+    )
+    assert boosty_skip is None
+
+    ingame_order_skip = asyncio.run(
+        client.inspect_ticket_context(
+            "Пропал заказ в /order и не пришла кирка с аукциона /ah",
+            channel_name="quest-19125",
+            known_facts={"nickname": "Steve"},
+            header_nickname="Steve",
+            discord_user_id=12,
+        )
+    )
+    assert ingame_order_skip is None
+
+
+def test_server_api_rate_limit_and_429_cooldown(monkeypatch):
+    _enable_api(monkeypatch)
+    hit_count = 0
+
+    class Fake429Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, params=None):
+            nonlocal hit_count
+            hit_count += 1
+            return _FakeResponse(429, {"error": "rate_limited", "message": "Too many requests"})
+
+    monkeypatch.setattr("bot.server_api.httpx.AsyncClient", Fake429Client)
+    client = ServerApiClient(retry_delay_seconds=0.0, max_rpm=50)
+
+    r1 = asyncio.run(client.check_punishments("Steve", discord_user_id=1))
+    r2 = asyncio.run(client.check_punishments("Alex", discord_user_id=2))
+    assert r1.status == "unavailable"
+    assert r2.status == "unavailable"
+    # После 429 второй запрос сразу ушёл в кулдаун и не долбил API повторно
+    assert hit_count == 1
+
+
+def test_policy_honors_api_auto_resolve_and_escalate():
+    meta = [{"id": "donate_not_received", "transfer_to_human": True, "checklist": "nickname,mode,payment_method,payment_proof"}]
+    out = policy.StructuredAgentOutput(
+        reply="Заказ оплачен и ждёт вашего входа на сервер. Я передам ваш тикет старшему специалисту.",
+        needs_human=True,
+        ready_for_staff=True,
+        from_json=True,
+    )
+    clean_reply, status = policy.decide_post_turn_transition(
+        clean_question="не пришёл донат",
+        matched_metas=meta,
+        parsed_output=out,
+        known_facts={"nickname": "Steve"},
+        collect_step_count=0,
+        api_policy_hint="auto_resolve",
+    )
+    assert status == "AUTO_SUPPORT"
+    assert "старшему специалисту" not in clean_reply.lower()
+
+    esc_reply, esc_status = policy.decide_post_turn_transition(
+        clean_question="не пришёл донат",
+        matched_metas=meta,
+        parsed_output=policy.StructuredAgentOutput(reply="Заказ оформлен на другой ник.", from_json=True),
+        known_facts={"nickname": "Steve"},
+        collect_step_count=0,
+        api_policy_hint="escalate",
+    )
+    assert esc_status == "HUMAN_MODE"
+    assert "специалист" in esc_reply.lower()

@@ -106,13 +106,27 @@ def is_user_human_transfer(text: str) -> bool:
     return _contains_phrase(text, USER_HUMAN_TRANSFER_PHRASES)
 
 
+_CONDITIONAL_TRANSFER_RE = re.compile(
+    r"(?:как\s+только|после\s+(?:этого|того\s+как)|когда\s+(?:вы\s+)?(?:пришл|скин|отправ|укаж|напиш)|"
+    r"если\s+(?:вы\s+)?(?:пришл|скин|отправ|не\s+помож))"
+    r"[^.!?\n]{0,100}"
+    r"(?:передам|передаю)\s+(?:ваш\s+)?тикет\s+старшему\s+специалисту",
+    re.IGNORECASE,
+)
+
+
 def is_llm_human_transfer(text: str) -> bool:
-    """Ответ LLM содержит обещание передать тикет человеку."""
+    """Ответ LLM содержит обещание немедленно передать тикет человеку.
+
+    Условные фразы вида «Как только пришлёте данные — я передам ваш тикет
+    старшему специалисту» не должны преждевременно блокировать диалог.
+    """
     if not text:
         return False
     if re.search(r"\[TRANSFER[A-Z_]*\]?", text, flags=re.IGNORECASE):
         return True
-    return _contains_phrase(text, LLM_TRANSFER_MARKERS)
+    cleaned = _CONDITIONAL_TRANSFER_RE.sub("", text)
+    return _contains_phrase(cleaned, LLM_TRANSFER_MARKERS)
 
 
 def should_force_human_transfer(text: str) -> bool:

@@ -221,3 +221,100 @@ def test_server_api_blocks_foreign_nickname_and_defaults_disabled(monkeypatch):
     )
     assert res_foreign.status == "forbidden"
     assert res_foreign.staff_fields == {}
+
+
+# ── 7. Регрессия по реальным тикетам продакшена ──────────────────────────────
+def test_prod_ticket_regressions_policy_intake_and_context():
+    from bot.filters import is_short_clarification
+
+    # #ticket-19109: голый IP без провайдера и города не закрывает ownership_proof
+    bare_ip = intake.parse_ticket_message("Мой IP 1.2.3.4, донатов не было", channel_name="ticket-19109")
+    assert bare_ip.facts.get("ip_address") == "1.2.3.4"
+    assert "ownership_proof" not in bare_ip.facts
+    missing_ip_only = policy.compute_missing_checklist(
+        ["nickname", "ownership_proof"], {"nickname": "Palma22122000", **bare_ip.facts}, bare_ip.clean_question
+    )
+    assert "ownership_proof" in missing_ip_only
+
+    full_proof = intake.parse_ticket_message(
+        "IP 1.2.3.4, провайдер Ростелеком, Московская область", channel_name="ticket-19109"
+    )
+    assert full_proof.facts.get("ownership_proof") == "ip_and_details"
+    assert policy.compute_missing_checklist(
+        ["nickname", "ownership_proof"], {"nickname": "Palma22122000", **full_proof.facts}, full_proof.clean_question
+    ) == []
+
+    # #ticket-19104 / #quest-18888: вопрос + преждевременная фраза передачи не включают HUMAN_MODE
+    pw_meta = [{"id": "password_reset", "transfer_to_human": True, "checklist": "nickname,ownership_proof"}]
+    parsed_premature = policy.parse_agent_response(
+        "Пришлите IP с 2ip.ru и провайдера? Я передам ваш тикет старшему специалисту. Пожалуйста, ожидайте."
+    )
+    clean_reply, status = policy.decide_post_turn_transition(
+        clean_question="забыл пароль",
+        matched_metas=pw_meta,
+        parsed_output=parsed_premature,
+        known_facts={"nickname": "Deusp"},
+        collect_step_count=0,
+    )
+    assert status == "COLLECTING_INFO"
+    assert "старшему специалисту" not in clean_reply.lower()
+
+    # #quest-19087: диагностированный сбой на стороне провайдера/RETN остаётся в AUTO_SUPPORT
+    net_meta = [{"id": "high_ping_lag", "transfer_to_human": False, "checklist": ""}]
+    isp_out = policy.StructuredAgentOutput(
+        reply=(
+            "По трассировке потери на магистрали RETN на стороне провайдера, кастомного IP нет. "
+            "Попробуйте перезагрузить роутер или VPN. Я передам ваш тикет старшему специалисту."
+        ),
+        needs_human=True,
+        ready_for_staff=True,
+        from_json=True,
+    )
+    net_reply, net_status = policy.decide_post_turn_transition(
+        clean_question="вот скрин tracert",
+        matched_metas=net_meta,
+        parsed_output=isp_out,
+        known_facts={},
+        collect_step_count=0,
+    )
+    assert net_status == "AUTO_SUPPORT"
+    assert "старшему специалисту" not in net_reply.lower()
+
+    # #quest-19098: для возврата после читера скрина бана недостаточно — нужно видеодоказательство
+    missing_video = policy.compute_missing_checklist(
+        ["nickname", "mode", "incident_time", "video_proof"],
+        {"nickname": "2hug", "mode": "lite 2", "has_screenshot": "true"},
+        "вот скриншоты бана читера в 17:30 мск",
+    )
+    assert "video_proof" in missing_video
+    assert "incident_time" not in missing_video
+
+    with_video = policy.compute_missing_checklist(
+        ["nickname", "mode", "incident_time", "video_proof"],
+        {"nickname": "2hug", "mode": "lite 2", "has_screenshot": "true"},
+        "вот видео убийства читером https://youtu.be/abc123 в 17:30 мск",
+    )
+    assert with_video == []
+
+    # #quest-19105 и #quest-19041: растянутый "pinggggggg" идёт в RAG, а "Где вводить?" берёт контекст ответа бота
+    assert is_short_clarification("pinggggggg") is False
+    assert intake.needs_history_context("Где вводить?") is True
+
+    captured_queries: list[str] = []
+    dummy_idx = SimpleNamespace(
+        search_with_metadata=lambda q, channel_name="": (captured_queries.append(q) or "", [])
+    )
+    agent = SupportAgent(LlmProvider("openrouter", MagicMock(), ModelRegistry("m")), dummy_idx)
+    agent._build_context(
+        "Где вводить?",
+        conversation_history=[
+            {"role": "user", "content": "На 1.21.11 с Marlow не заходит"},
+            {"role": "assistant", "content": "Попробуйте прямой адрес play.sinussmp.ru или 87.251.74.8."},
+        ],
+        channel_name="quest-19041",
+    )
+    assert captured_queries
+    assert "play.sinussmp.ru" in captured_queries[-1]
+
+    agent._build_context("pinggggggg", conversation_history=[], channel_name="quest-19105")
+    assert captured_queries[-1] == "ping"

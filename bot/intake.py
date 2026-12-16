@@ -50,6 +50,26 @@ _DONATE_PROBLEM_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _RECOVERY_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_RECOVERY_PROVIDER_GEO_RE = re.compile(
+    r"\b(?:ростелеком|билайн|beeline|мтс|mts|мегафон|megafon|теле2|tele2|дом\.?ру|dom\.?ru|"
+    r"мгтс|йота|yota|т2|киевстар|kyivstar|vodafone|lifecell|казахтелеком|beltelecom|"
+    r"область|обл\.|край|республика|москва|санкт-петербург|спб|питер|екатеринбург|новосибирск|"
+    r"казань|краснодар|киев|алматы|астана|минск|россия|украина|казахстан|беларусь|германия|польша)\b",
+    re.IGNORECASE,
+)
+_RECOVERY_FORM_PROVIDER_RE = re.compile(
+    r"(?:провайдер|город|страна|область)[ \t]*[:=-][ \t]*([^\n]{3,60})",
+    re.IGNORECASE,
+)
+_VIDEO_PROOF_RE = re.compile(
+    r"(?:youtube\.com|youtu\.be|disk\.yandex|drive\.google|streamable\.com|medal\.tv|vk\.com/video|"
+    r"\.(?:mp4|mov|webm|mkv)\b|\b(?:вот\s+видео|скинул\s+видео|прикрепил\s+видео|откат\s+вот|запись\s+вот)\b)",
+    re.IGNORECASE,
+)
+_INCIDENT_TIME_RE = re.compile(
+    r"(?:\b\d{1,2}[:.]\d{2}\b|\b(?:мск|вчера|сегодня|минут\w*\s+назад|час\w*\s+назад|полчаса\s+назад)\b)",
+    re.IGNORECASE,
+)
 _RECOVERY_TWINKS_RE = re.compile(
     r"есть\s+ли\s+у\s+вас\s+твинки\?\s*напишите\s+их\s+ники\s*([^\n]+)",
     re.IGNORECASE,
@@ -147,11 +167,29 @@ def parse_ticket_message(
         elif first in ("нет", "не", "неи", "net", "no", "-"):
             facts["is_bedrock"] = "false"
 
-    # 4. Поля анкеты восстановления / оплаты / RGB-кодов / багов
+    # 4. Поля анкеты восстановления / оплаты / RGB-кодов / багов / видео / времени
     m_ip = _RECOVERY_IP_RE.search(text)
     if m_ip and m_ip.group(0) != "87.251.74.8":
         facts["ip_address"] = m_ip.group(0)
-        facts["ownership_proof"] = "ip_provided"
+
+    has_provider_geo = bool(_RECOVERY_PROVIDER_GEO_RE.search(text))
+    if not has_provider_geo:
+        for m_pg in _RECOVERY_FORM_PROVIDER_RE.finditer(text):
+            val = m_pg.group(1).strip(" .,:-").lower()
+            if val and val not in ("нет", "нету", "-", "не знаю", "хз", "неизвестно") and not _RECOVERY_IP_RE.fullmatch(val):
+                has_provider_geo = True
+                break
+    if has_provider_geo:
+        facts["provider_or_geo"] = "provided"
+
+    if facts.get("ip_address") and facts.get("provider_or_geo"):
+        facts["ownership_proof"] = "ip_and_details"
+
+    if _VIDEO_PROOF_RE.search(text):
+        facts["video_proof"] = "provided"
+
+    if _INCIDENT_TIME_RE.search(text):
+        facts["incident_time"] = "provided"
 
     m_twinks = _RECOVERY_TWINKS_RE.search(text)
     if m_twinks and m_twinks.group(1).strip():
@@ -196,6 +234,11 @@ _DANGLING_PREFIXES: tuple[str, ...] = (
     "а через ",
     "это как",
     "как оформить",
+    "где вводить",
+    "куда вводить",
+    "куда писать",
+    "куда нажимать",
+    "что дальше",
     "из другой",
     "из россии",
     "просто удалил",

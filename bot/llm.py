@@ -15,6 +15,7 @@ import base64
 from dataclasses import dataclass, field
 import inspect
 import random
+import re
 import threading
 import time
 
@@ -789,20 +790,31 @@ class SupportAgent:
         """Возвращает `(context_text, matched_metadata_list)` по текущему вопросу и контексту тикета."""
         parsed = parse_ticket_message(user_input, channel_name=channel_name)
         query = parsed.clean_question or extract_ticket_problem_text(user_input)
+        query = re.sub(r"([a-zA-Zа-яА-ЯёЁ])\1{2,}", r"\1", query)
         if needs_history_context(query):
             prev_user = ""
+            prev_assistant = ""
             for entry in reversed(conversation_history or []):
-                if isinstance(entry, dict) and entry.get("role") == "user":
-                    raw_prev = str(entry.get("content") or "")
-                    raw_prev = raw_prev.replace("[Пользователь]", "").replace("[Система]", "").strip()
+                if not isinstance(entry, dict):
+                    continue
+                role = entry.get("role")
+                raw_content = str(entry.get("content") or "").strip()
+                if not raw_content:
+                    continue
+                if role == "assistant" and not prev_assistant:
+                    prev_assistant = " ".join(raw_content.split())[:160]
+                elif role == "user" and not prev_user:
+                    raw_prev = raw_content.replace("[Пользователь]", "").replace("[Система]", "").strip()
                     cleaned_prev = parse_ticket_message(raw_prev, channel_name=channel_name).clean_question
                     if cleaned_prev and not is_short_clarification(cleaned_prev):
                         prev_user = cleaned_prev
-                        break
-            if not prev_user and is_short_clarification(query):
+                if prev_user and prev_assistant:
+                    break
+            if not prev_user and not prev_assistant and is_short_clarification(query):
                 return "", []
-            if prev_user:
-                query = f"{prev_user} {query}".strip()
+            context_parts = [part for part in (prev_user, prev_assistant, query) if part]
+            if context_parts:
+                query = " ".join(context_parts).strip()
 
         try:
             search_with_meta = getattr(self._index, "search_with_metadata", None)

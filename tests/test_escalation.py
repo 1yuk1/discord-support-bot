@@ -92,6 +92,12 @@ def test_llm_marker_is_narrow():
     assert is_llm_human_transfer("Ожидайте ответа [TRANSFER_TO_HUM")
     assert not is_llm_human_transfer("Если проблема останется, можно обратиться к специалисту.")
     assert not is_llm_human_transfer("Передам информацию в ответе ниже.")
+    assert not is_llm_human_transfer(
+        "Укажите провайдера и город. Как только пришлёте эти данные — я передам ваш тикет старшему специалисту."
+    )
+    assert not is_llm_human_transfer(
+        "Пришлите видео, после этого передам тикет старшему специалисту."
+    )
 
 
 def test_strip_transfer_tag():

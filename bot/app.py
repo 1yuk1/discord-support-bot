@@ -225,6 +225,18 @@ def _register_events(bot: commands.Bot, router: MessageRouter) -> None:
             logger.info("Требуемые роли бота: %s", sorted(settings.BOT_ROLE_IDS))
         if settings.IGNORED_ROLE_IDS:
             logger.info("Игнорируемые роли: %s", sorted(settings.IGNORED_ROLE_IDS))
+
+        from bot.server_api import server_api
+
+        if server_api.is_enabled:
+            who = await server_api.whoami()
+            if who and who.get("name"):
+                logger.info("SinusSMP Integration API подключён | ключ=%s", who["name"])
+            else:
+                logger.warning(
+                    "SinusSMP Integration API включён, но /whoami не ответил 200 — "
+                    "проверьте SERVER_API_URL и SERVER_API_KEY"
+                )
         logger.info("─────────────────────────")
 
     @bot.event

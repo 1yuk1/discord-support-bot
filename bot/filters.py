@@ -61,7 +61,7 @@ CHITCHAT_THANKS_PHRASES = frozenset({
 SINGLE_WORD_SEARCH_ALLOWLIST = frozenset({
     "донат", "бусти", "boosty", "приват", "приваты", "регион", "вайп",
     "клан", "кланы", "крафт", "крафты", "войс", "voice", "plasmo",
-    "пинг", "лаги", "бедрок", "bedrock", "правила", "шахта", "квесты",
+    "пинг", "ping", "лаги", "lag", "lags", "бедрок", "bedrock", "правила", "шахта", "квесты",
     "префикс", "титул", "титулы", "дуэли", "кейсы", "леденцы", "шарды",
     "тотем", "тотемы", "моды", "сайт", "айпи", "ip", "версия", "версии",
     "капча", "проверка", "телеграм", "telegram", "вк", "привязка",
@@ -250,10 +250,12 @@ def is_short_clarification(text: str) -> bool:
     # Команды вида /ps, /mine, /link всегда должны идти в RAG.
     if re.search(r"/[a-zA-Z0-9_]+", stripped):
         return False
-    # Однословные доменные запросы («донат», «бусти», «вайп», «приват», «ip») — в RAG!
+    # Однословные доменные запросы («донат», «бусти», «вайп», «приват», «ip», «pinggggggg») — в RAG!
     tokens = re.findall(r"\w+", lowered)
-    if len(tokens) == 1 and tokens[0] in SINGLE_WORD_SEARCH_ALLOWLIST:
-        return False
+    if len(tokens) == 1:
+        collapsed = re.sub(r"([a-zа-яё])\1{2,}", r"\1", tokens[0])
+        if tokens[0] in SINGLE_WORD_SEARCH_ALLOWLIST or collapsed in SINGLE_WORD_SEARCH_ALLOWLIST:
+            return False
     # Голые числа и числа с «+»: ответ на ранее заданный ботом вопрос.
     if re.fullmatch(r"\d{1,4}\+?", stripped):
         return True

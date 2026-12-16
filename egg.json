@@ -510,7 +510,7 @@
         },
         {
             "name": "Server API URL",
-            "description": "Базовый URL внутреннего HTTP API проекта (оставить пустым, если выключено)",
+            "description": "Базовый URL внутреннего read-only API проекта (задаётся вручную в панели, не хранится в репозитории)",
             "env_variable": "SERVER_API_URL",
             "default_value": "",
             "user_viewable": true,
@@ -520,7 +520,7 @@
         },
         {
             "name": "Server API Key",
-            "description": "Токен доступа к внутреннему read-only API проекта (оставить пустым, если выключено)",
+            "description": "Секретный X-Api-Key для SinusSMP Integration API (оставить пустым, если выключено)",
             "env_variable": "SERVER_API_KEY",
             "default_value": "",
             "user_viewable": true,
@@ -536,6 +536,16 @@
             "user_viewable": true,
             "user_editable": true,
             "rules": "nullable|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Server API Timeout Seconds",
+            "description": "Таймаут запросов к SinusSMP Integration API в секундах (по умолчанию 15 — проверка наказаний на сервере занимает до 10с)",
+            "env_variable": "SERVER_API_TIMEOUT_SECONDS",
+            "default_value": "15",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|numeric",
             "field_type": "text"
         }
     ]

@@ -75,6 +75,7 @@ _FIELD_LABELS_RU: dict[str, str] = {
     "bug_repro": "пошаговое описание воспроизведения бага и скриншот/видео",
     "incident_time": "точное время происшествия по МСК и скриншот/видео",
     "incident_details": "точное время по МСК, что пропало и видео/скриншот",
+    "video_proof": "видеодоказательство, на котором видно убийство читером (ссылка на YouTube/Яндекс.Диск или видео)",
     "ban_details": "кто выдал бан, дата бана и скриншот окна блокировки",
     "evidence": "координаты/время и скриншоты или видео нарушения",
     "rgb_code": "готовый RGB-код префикса/титула одной строкой",
@@ -216,6 +217,70 @@ def _select_governing_item(items: list[dict] | None, clean_q: str) -> dict | Non
     return items[0]
 
 
+_STILL_COLLECTING_QUESTION_RE = re.compile(
+    r"(?:пришл|укаж|уточн|скин|напиш|подскаж|прикрепит|отправ|какой|какая|какие|каком|откуда|есть\s+ли|пробовали)",
+    re.IGNORECASE,
+)
+_CONDITIONAL_PROMISE_RE = re.compile(
+    r"(?:как\s+только|после\s+(?:этого|того\s+как)|когда\s+(?:вы\s+)?(?:пришл|скин|отправ|укаж|напиш))",
+    re.IGNORECASE,
+)
+_PREMATURE_TRANSFER_SENTENCE_RE = re.compile(
+    r"(?:^|\n+|\s+)(?:я\s+)?(?:передам|передаю)\s+(?:ваш\s+)?тикет\s+старшему\s+специалисту[^.\n]*\.?(?:\s*пожалуйста,\s*ожидайте[^.\n]*\.?)?",
+    re.IGNORECASE,
+)
+_VIDEO_URL_RE = re.compile(
+    r"(?:youtube\.com|youtu\.be|disk\.yandex|drive\.google|streamable\.com|medal\.tv|vk\.com/video|\.(?:mp4|mov|webm|mkv)\b)",
+    re.IGNORECASE,
+)
+_TIME_MENTION_RE = re.compile(
+    r"(?:\b\d{1,2}[:.]\d{2}\b|\b(?:мск|вчера|сегодня|минут\w*\s+назад|час\w*\s+назад)\b)",
+    re.IGNORECASE,
+)
+_LOST_ITEMS_RE = re.compile(
+    r"\b(?:сет|брон[яию]|меч|булав[ауы]|кирк[ауи]|тотем|незерит|шалкер|элитр|вещи|ресурс|лут|инвентар|список)\w*\b",
+    re.IGNORECASE,
+)
+_EXTERNAL_NETWORK_DOC_IDS = frozenset({
+    "high_ping_lag",
+    "conn_timeout",
+    "how_to_connect",
+    "bedrock_support",
+})
+_EXTERNAL_NETWORK_VERDICT_RE = re.compile(
+    r"(?:на\s+стороне\s+провайдер|магистрал|retn|вне\s+контроля\s+сервера|сервер\s+повлиять\s+не\s+может|"
+    r"кастомн\w*\s+ip\s+нет|перезагрузит\w*\s+роутер|сменит\w*\s+ip|используйте\s+vpn|обратит\w*\s+к\s+провайдер)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_still_collecting(reply: str) -> bool:
+    """True, если бот в ответе всё ещё просит игрока прислать данные или ставит условие для передачи."""
+    if not reply:
+        return False
+    if "?" in reply and _STILL_COLLECTING_QUESTION_RE.search(reply):
+        return True
+    if _CONDITIONAL_PROMISE_RE.search(reply) and _STILL_COLLECTING_QUESTION_RE.search(reply):
+        return True
+    return False
+
+
+def _strip_premature_transfer_sentence(reply: str) -> str:
+    """Убирает преждевременную фразу передачи специалисту, если бот остаётся в сборе данных/автоответе."""
+    if not reply:
+        return ""
+    cleaned = _PREMATURE_TRANSFER_SENTENCE_RE.sub("", reply).strip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned or reply.strip()
+
+
+def _is_external_network_article(meta: dict | None) -> bool:
+    if not meta:
+        return False
+    doc_id = str(meta.get("id") or "")
+    return doc_id in _EXTERNAL_NETWORK_DOC_IDS or doc_id.startswith("network_diagnostics")
+
+
 def compute_missing_checklist(
     checklist: list[str],
     known_facts: dict[str, str],
@@ -231,15 +296,26 @@ def compute_missing_checklist(
     for field_key in checklist:
         if known_facts.get(field_key):
             continue
+        if field_key == "ownership_proof":
+            if known_facts.get("ip_address") and known_facts.get("provider_or_geo"):
+                continue
         if field_key == "payment_proof" and known_facts.get("has_screenshot") == "true":
             continue
-        if field_key in ("evidence", "ban_details", "incident_time", "incident_details") and (
-            known_facts.get("has_screenshot") == "true"
-            or "youtube.com" in lowered
-            or "youtu.be" in lowered
-            or "disk.yandex" in lowered
+        if field_key == "video_proof":
+            if _VIDEO_URL_RE.search(lowered):
+                continue
+        if field_key in ("evidence", "ban_details") and (
+            known_facts.get("has_screenshot") == "true" or _VIDEO_URL_RE.search(lowered)
         ):
             continue
+        if field_key == "incident_time":
+            if _TIME_MENTION_RE.search(lowered):
+                continue
+        if field_key == "incident_details":
+            has_items = bool(_LOST_ITEMS_RE.search(lowered)) and len(clean_text.split()) >= 6
+            has_media = known_facts.get("has_screenshot") == "true" or bool(_VIDEO_URL_RE.search(lowered))
+            if has_items and (has_media or _TIME_MENTION_RE.search(lowered)):
+                continue
         if field_key == "bug_repro" and len(clean_text.split()) >= 18:
             continue
         if field_key == "country_or_alternative" and len(clean_text.split()) >= 6:
@@ -285,6 +361,12 @@ def build_policy_instruction(
                     "РЕЖИМ ПОЛИТИКИ: Все доступные данные собраны (или достигнут лимит уточнений). "
                     "Подтверди получение информации и сообщи, что передаёшь тикет старшему специалисту для проверки."
                 )
+        elif not req_human:
+            parts.append(
+                "РЕЖИМ ПОЛИТИКИ: Постарайся решить вопрос самостоятельно по КОНТЕКСТУ БАЗЫ ЗНАНИЙ без передачи человеку. "
+                "Если причина внешняя (магистраль/провайдер, блокировка страны, кэш клиента, правила сервера) — дай финальный совет "
+                "и предложи закрыть тикет, если вопросов больше нет, НЕ переводя на специалиста."
+            )
 
     return "\n".join(parts)
 
@@ -335,12 +417,22 @@ def decide_post_turn_transition(
     known_facts: dict[str, str],
     collect_step_count: int,
     max_collect_steps: int = MAX_COLLECT_STEPS,
+    api_policy_hint: str = "",
 ) -> tuple[str, str]:
     """Проверяет ответ модели и возвращает итоговые `(final_reply, target_status)`.
 
     `target_status` одно из: `"AUTO_SUPPORT"`, `"COLLECTING_INFO"`, `"HUMAN_MODE"`.
     """
     reply = parsed_output.reply.strip()
+
+    if api_policy_hint == "auto_resolve":
+        return _strip_premature_transfer_sentence(reply), "AUTO_SUPPORT"
+    if api_policy_hint == "collect_more" and (collect_step_count + 1) < max_collect_steps:
+        return _strip_premature_transfer_sentence(reply), "COLLECTING_INFO"
+    if api_policy_hint == "escalate":
+        if "специалист" not in reply.lower() and "администрац" not in reply.lower():
+            reply = f"{reply}\n\n{TRANSFER_ANSWER}".strip() if reply else TRANSFER_ANSWER
+        return reply, "HUMAN_MODE"
 
     if is_informational_question(clean_question):
         return reply, "AUTO_SUPPORT"
@@ -350,17 +442,28 @@ def decide_post_turn_transition(
         req_human, checklist = _extract_checklist_from_meta_or_item(governing)
         if req_human:
             missing = compute_missing_checklist(checklist, known_facts, clean_question)
-            if checklist and missing and (collect_step_count + 1) < max_collect_steps and not parsed_output.ready_for_staff:
-                return reply, "COLLECTING_INFO"
+            can_escalate_early = (
+                parsed_output.from_json
+                and parsed_output.ready_for_staff
+                and not _looks_like_still_collecting(reply)
+            )
+            if checklist and missing and (collect_step_count + 1) < max_collect_steps and not can_escalate_early:
+                return _strip_premature_transfer_sentence(reply), "COLLECTING_INFO"
             if "специалист" not in reply.lower() and "администрац" not in reply.lower():
                 reply = f"{reply}\n\n{TRANSFER_ANSWER}".strip() if reply else TRANSFER_ANSWER
             return reply, "HUMAN_MODE"
 
+        if _looks_like_still_collecting(reply):
+            return _strip_premature_transfer_sentence(reply), "AUTO_SUPPORT"
+        if _is_external_network_article(governing) and _EXTERNAL_NETWORK_VERDICT_RE.search(reply):
+            return _strip_premature_transfer_sentence(reply), "AUTO_SUPPORT"
         if parsed_output.needs_human and parsed_output.ready_for_staff:
             return reply, "HUMAN_MODE"
         return reply, "AUTO_SUPPORT"
 
     # 3. Если статей в RAG не нашлось (matched_metas пуст, напр. короткий диалог или FakeAgent в тестах)
-    if parsed_output.needs_human:
+    if parsed_output.needs_human and not _looks_like_still_collecting(reply):
         return reply, "HUMAN_MODE"
+    if parsed_output.needs_human:
+        return _strip_premature_transfer_sentence(reply), "AUTO_SUPPORT"
     return reply, "AUTO_SUPPORT"

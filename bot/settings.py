@@ -648,7 +648,7 @@ SERVER_API_ENABLED: bool = bool(_server_api_cfg.get("enabled", False))
 SERVER_API_URL: str = str(_server_api_cfg.get("url", "")).strip()
 SERVER_API_KEY: str = str(_server_api_cfg.get("api_key", "")).strip()
 SERVER_API_USE_PROXY: bool = bool(_server_api_cfg.get("use_proxy", False))
-SERVER_API_TIMEOUT_SECONDS: float = float(_server_api_cfg.get("timeout_seconds", 5.0))
+SERVER_API_TIMEOUT_SECONDS: float = float(_server_api_cfg.get("timeout_seconds", 15.0))
 
 # ── Runtime state ────────────────────────────────────────────────────────────
 _state_cfg = _section("state")
@@ -740,6 +740,10 @@ _HOT_RELOADABLE: tuple[tuple, ...] = (
     ("CIRCUIT_BREAKER_THRESHOLD", "ai", "circuit_breaker_threshold", int, 3),
 
     ("STATE_TTL_SECONDS", "state", "ttl_seconds", int, 7 * 24 * 60 * 60),
+
+    ("SERVER_API_ENABLED", "server_api", "enabled", bool, False),
+    ("SERVER_API_USE_PROXY", "server_api", "use_proxy", bool, False),
+    ("SERVER_API_TIMEOUT_SECONDS", "server_api", "timeout_seconds", float, 15.0),
 )
 
 # Требуют рестарта. Список нужен, чтобы /config reload честно сказал, что
@@ -756,6 +760,8 @@ RESTART_REQUIRED_KEYS: tuple[str, ...] = (
     "[knowledge].collection_name",
     "[reminders].check_interval_minutes",
     "[developer_logs].*",
+    "[server_api].url",
+    "[server_api].api_key",
 )
 
 

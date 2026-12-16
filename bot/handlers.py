@@ -29,6 +29,7 @@ from bot.limits import (
 )
 from bot.llm import ERROR_PREFIX, ERROR_TIMEOUT
 from bot.logging_setup import channel_label, log_exception, logger
+from bot.server_api import server_api
 from bot.state import store
 from bot.text_utils import normalize_for_dedup
 
@@ -207,6 +208,7 @@ class MessageRouter:
         text: str,
         history_snapshot: list[dict],
         image_urls,
+        extra_system_instruction: str = "",
     ) -> tuple[str, list[dict]]:
         async with self._semaphore:
             try:
@@ -217,6 +219,7 @@ class MessageRouter:
                         history_snapshot,
                         image_urls,
                         channel_name=state.get("channel_name", ""),
+                        extra_system_instruction=extra_system_instruction,
                         response_format=policy.STRUCTURED_RESPONSE_FORMAT,
                         known_facts=store.flat_facts(state),
                         collect_step_count=int(state.get("collect_step_count", 0) or 0),
@@ -319,11 +322,44 @@ class MessageRouter:
                 raw_answer = None
                 matched_metas: list[dict] = []
                 history_snapshot = list(state["history"])
+                api_result = None
+                if server_api.is_enabled:
+                    try:
+                        nick_entry = (state.get("facts") or {}).get("nickname")
+                        header_nick = (
+                            str(nick_entry.get("value") or "").strip()
+                            if isinstance(nick_entry, dict) and nick_entry.get("source") == "ticket_header"
+                            else ""
+                        )
+                        api_result = await server_api.inspect_ticket_context(
+                            cur_text,
+                            channel_name=state.get("channel_name", ""),
+                            known_facts=store.flat_facts(state),
+                            header_nickname=header_nick,
+                            discord_user_id=int(state.get("last_user_id", 0) or 0),
+                            history=history_snapshot,
+                        )
+                        if api_result is not None:
+                            logger.info(
+                                "Integration API lookup | channel_id=%s | kind=%s | status=%s | policy=%s",
+                                channel_id,
+                                api_result.kind,
+                                api_result.status,
+                                api_result.recommended_policy,
+                            )
+                    except Exception as api_exc:
+                        log_exception("Ошибка вызова SinusSMP Integration API", api_exc, channel_id=channel_id)
+                api_extra = api_result.prompt_context if api_result is not None else ""
                 try:
                     try:
                         async with channel.typing():
                             raw_answer, matched_metas = await self._invoke_agent_answer(
-                                channel_id, state, cur_text, history_snapshot, cur_images
+                                channel_id,
+                                state,
+                                cur_text,
+                                history_snapshot,
+                                cur_images,
+                                extra_system_instruction=api_extra,
                             )
                     except Exception as typing_exc:
                         if raw_answer is None:
@@ -332,7 +368,12 @@ class MessageRouter:
                                 typing_exc,
                             )
                             raw_answer, matched_metas = await self._invoke_agent_answer(
-                                channel_id, state, cur_text, history_snapshot, cur_images
+                                channel_id,
+                                state,
+                                cur_text,
+                                history_snapshot,
+                                cur_images,
+                                extra_system_instruction=api_extra,
                             )
                 except Exception as exc:
                     log_exception("Сбой в run_ai_reply", exc, channel_id=channel_id)
@@ -370,6 +411,7 @@ class MessageRouter:
                         parsed_output=parsed_out,
                         known_facts=store.flat_facts(state),
                         collect_step_count=int(state.get("collect_step_count", 0) or 0),
+                        api_policy_hint=api_result.recommended_policy if api_result is not None else "",
                     )
 
                 await safe_send(channel, clean_answer)
@@ -526,6 +568,8 @@ class MessageRouter:
         ch_name = getattr(channel, "name", "") or ""
         if ch_name:
             state["channel_name"] = ch_name
+        if not message.author.bot:
+            state["last_user_id"] = int(getattr(message.author, "id", 0) or 0)
 
         # Вступление живого сотрудника стаффа в тикет: бот молча уступает диалог человеку,
         # не отправляя никаких лишних сообщений в канал.

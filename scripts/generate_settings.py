@@ -155,6 +155,7 @@ KNOWN_OPTIONAL_VARS = (
     "SERVER_API_URL",
     "SERVER_API_KEY",
     "SERVER_API_USE_PROXY",
+    "SERVER_API_TIMEOUT_SECONDS",
 )
 
 
@@ -361,12 +362,12 @@ site_url = {quote(env("SERVER_SITE_URL", "https://sinussmp.com"))}
 boosty_url = {quote(env("SERVER_BOOSTY_URL", "https://boosty.to/ingrog"))}
 
 [server_api]
-# Внутренний read-only HTTP API сервера (по умолчанию выключен до подключения эндпоинтов).
+# Внутренний read-only HTTP API сервера (URL и ключ задаются только на сервере).
 enabled = {boolean("SERVER_API_ENABLED", False)}
 url = {quote(env("SERVER_API_URL"))}
 api_key = {quote(env("SERVER_API_KEY"))}
 use_proxy = {boolean("SERVER_API_USE_PROXY", False)}
-timeout_seconds = 5.0
+timeout_seconds = {number("SERVER_API_TIMEOUT_SECONDS", 15.0)}
 
 [state]
 snapshot_file = "logs/conversation_state.json"
