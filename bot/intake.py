@@ -22,9 +22,14 @@ _EMOJI_STRIP_RE = re.compile(r"^[^\wа-яА-ЯёЁ]+|[^\wа-яА-ЯёЁ]+$")
 
 _QUEST_NICK_RE = re.compile(r"ваш\s+(?:игровой\s+)?никнейм\s+([A-Za-z0-9_]{3,20})", re.IGNORECASE)
 _INLINE_NICK_RE = re.compile(
-    r"(?:мой\s+ник(?:нейм)?|на\s+нике|ник(?:нейм)?(?:\s*[:=-]|\s+))\s*([A-Za-z0-9_]{3,20})",
+    r"(?:(?:мой\s+)?ник(?:нейм)?|на\s+нике)\s*(?:[:=-]\s*|\s+)([A-Za-z0-9_]{3,20})\b",
     re.IGNORECASE,
 )
+_INLINE_NICK_STOPWORDS = frozenset({
+    "да", "нет", "мой", "ник", "not", "the", "and", "for", "from", "with",
+    "ban", "mute", "vip", "mvp", "pro", "lite", "prac", "boosty", "site",
+    "minecraft", "bedrock", "java", "easydonate", "sinussmp",
+})
 _QUEST_MODE_RE = re.compile(
     r"на\s+каком\s+режиме\s+играете\?\s*lite1-3\s*\|\s*prac\s*([^\n]+)",
     re.IGNORECASE,
@@ -141,7 +146,7 @@ def parse_ticket_message(
     m_nick = _QUEST_NICK_RE.search(text) if is_form else _INLINE_NICK_RE.search(text)
     if m_nick:
         cand = m_nick.group(1).strip()
-        if cand.lower() not in ("да", "нет", "мой", "ник"):
+        if cand.lower() not in _INLINE_NICK_STOPWORDS:
             facts["nickname"] = cand
 
     # 2. Извлечение игрового режима

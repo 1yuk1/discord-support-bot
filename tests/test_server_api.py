@@ -293,6 +293,86 @@ def test_live_ticket_nick_and_punishment_phrasing(monkeypatch):
     assert seen_calls[-1][1] == {"nick": "Steve"}
 
 
+def test_wrong_payment_id_falls_back_to_product_and_amount_and_relaxes_promo(monkeypatch):
+    from bot import intake
+
+    _enable_api(monkeypatch)
+    posts: list[dict] = []
+
+    class FakeFallbackClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, params=None):
+            if url.endswith("/catalog"):
+                return _FakeResponse(
+                    200,
+                    [
+                        {
+                            "productId": 42,
+                            "name": "Леденцы",
+                            "server": "все",
+                            "variations": [
+                                {"variationId": 102, "name": "500 леденцов", "amount": 500, "price": 599.0}
+                            ],
+                        }
+                    ],
+                )
+            return _FakeResponse(200, {})
+
+        async def post(self, url, json=None):
+            body = dict(json or {})
+            posts.append(body)
+            # 1) Банковский/неверный номер платежа не находится
+            if body.get("paymentId") == "999888777666":
+                return _FakeResponse(
+                    422,
+                    {"error": "payment_id_not_found", "message": "По ID платежа заказ не найден."},
+                )
+            # 2) Сумма 599 не подошла (был промокод), возвращаем NOT_FOUND
+            if body.get("productId") == 42 and body.get("amount") == 599.0:
+                return _FakeResponse(200, {"result": "NOT_FOUND", "matches": []})
+            # 3) Ослабленный запрос по productId + date находит реальный заказ
+            if body.get("productId") == 42 and "amount" not in body:
+                return _FakeResponse(200, {"result": "FOUND", "matches": [{"status": "WAITING_FOR_PLAYER"}]})
+            return _FakeResponse(200, {"result": "NOT_FOUND", "matches": []})
+
+    monkeypatch.setattr("bot.server_api.httpx.AsyncClient", FakeFallbackClient)
+    client = ServerApiClient(retry_delay_seconds=0.0)
+
+    # Номер телефона не должен приниматься за paymentId
+    phone_crit = _extract_purchase_criteria("оплатил с телефона +79991234567 599 руб")
+    assert "paymentId" not in phone_crit
+    assert phone_crit["amount"] == 599.0
+
+    # «мой никнейм: Steve» работает, а стоп-слово «ник bedrock» игнорируется
+    assert intake.parse_ticket_message("мой никнейм: Steve").facts.get("nickname") == "Steve"
+    assert "nickname" not in intake.parse_ticket_message("ник bedrock").facts
+
+    res = asyncio.run(
+        client.inspect_ticket_context(
+            "Купил 500 леденцов за 599 руб 15.12.2026 на сайте, номер операции СБП 999888777666, не пришло",
+            channel_name="donate-19150",
+            known_facts={"nickname": "Steve"},
+            header_nickname="Steve",
+            discord_user_id=55,
+        )
+    )
+    assert res is not None
+    assert res.status == "ok"
+    assert res.recommended_policy == "auto_resolve"
+    assert len(posts) == 3
+    assert posts[0] == {"nick": "Steve", "paymentId": "999888777666"}
+    assert posts[1] == {"nick": "Steve", "productId": 42, "amount": 599.0, "date": "2026-12-15"}
+    assert posts[2] == {"nick": "Steve", "productId": 42, "date": "2026-12-15"}
+
+
 def test_policy_honors_api_auto_resolve_and_escalate():
     meta = [{"id": "donate_not_received", "transfer_to_human": True, "checklist": "nickname,mode,payment_method,payment_proof"}]
     out = policy.StructuredAgentOutput(

@@ -81,6 +81,7 @@ _ORDER_NUM_LABELED_RE = re.compile(
     re.IGNORECASE,
 )
 _LONG_DIGITS_RE = re.compile(r"(?<!\d)(\d{7,22})(?!\d)")
+_PHONE_LIKE_RE = re.compile(r"(?<!\d)(?:\+?\s*7|8)[\s()-]*9\d{2}[\s()-]*\d{3}[\s()-]*\d{2}[\s()-]*\d{2}(?!\d)")
 _AMOUNT_RE = re.compile(
     r"(?<!\d)(\d{2,6}(?:[.,]\d{1,2})?)\s*(?:₽|руб(?:\.|л[еяей])?|р\b|rub\b)",
     re.IGNORECASE,
@@ -191,16 +192,18 @@ def _extract_purchase_criteria(text: str, *, now_msk: datetime | None = None) ->
             criteria["paymentId"] = cand
 
     m_ord = _ORDER_NUM_LABELED_RE.search(src)
-    if m_ord:
-        criteria["orderNumber"] = m_ord.group(1).strip("# ")
+    if m_ord and "paymentId" not in criteria:
+        # По спецификации paymentId ищет и среди ID платёжной системы, и среди номеров заказов сайта —
+        # отправлять его как paymentId безопаснее, если игрок перепутал номер заказа и ID платежа.
+        criteria["paymentId"] = m_ord.group(1).strip("# ")
 
     if "paymentId" not in criteria and "orderNumber" not in criteria:
-        # Длинные числа (7-22 цифры), не являющиеся Discord snowflake в URL/упоминаниях
-        stripped_urls = re.sub(r"https?://\S+", " ", src)
-        stripped_mentions = re.sub(r"<[@#&!]*\d+>", " ", stripped_urls)
-        for m_num in _LONG_DIGITS_RE.finditer(stripped_mentions):
+        # Длинные числа (7-22 цифры), исключая URL, Discord-упоминания и номера телефонов
+        cleaned_src = re.sub(r"https?://\S+", " ", src)
+        cleaned_src = re.sub(r"<[@#&!]*\d+>", " ", cleaned_src)
+        cleaned_src = _PHONE_LIKE_RE.sub(" ", cleaned_src)
+        for m_num in _LONG_DIGITS_RE.finditer(cleaned_src):
             cand = m_num.group(1)
-            # Не путаем IP-адреса и не берём короткие числа
             criteria["paymentId"] = cand
             break
 
@@ -902,28 +905,71 @@ class ServerApiClient:
                 return None
 
             criteria = _extract_purchase_criteria(combined_text)
-            has_exact_id = bool(criteria.get("paymentId") or criteria.get("orderNumber"))
-            if has_exact_id:
-                # По спецификации заказ должен подойти под ВСЕ переданные поля:
-                # при наличии точного номера из чека не добавляем менее точные фильтры.
-                return await self.check_purchase(
+            payment_id = criteria.get("paymentId", "")
+            order_number = criteria.get("orderNumber", "")
+            amount = criteria.get("amount")
+            date = criteria.get("date", "")
+
+            primary_result: IntegrationApiResult | None = None
+            if payment_id or order_number:
+                # Шаг 1: ищем строго по номеру из чека (без лишних фильтров).
+                primary_result = await self.check_purchase(
                     nick=nick,
-                    payment_id=criteria.get("paymentId", ""),
-                    order_number=criteria.get("orderNumber", ""),
+                    payment_id=payment_id,
+                    order_number=order_number,
                     discord_user_id=discord_user_id,
                     ticket_header_nick=header_nickname,
                 )
+                # Если заказ найден, nick_mismatch, запрещён, невалидный ник или API недоступен — сразу возвращаем.
+                if primary_result.status not in ("not_found", "payment_id_not_found"):
+                    return primary_result
 
+            # Шаг 2 (fallback при неверном/банковском/старом ID или когда ID вообще не указан):
+            # пробуем найти покупку по товару из каталога, сумме и дате.
             catalog = await self.get_catalog()
             prod_id = match_product_id(combined_text, catalog)
-            if prod_id is not None:
-                criteria["productId"] = prod_id
+            if prod_id is not None or amount is not None:
+                fallback_res = await self.check_purchase(
+                    nick=nick,
+                    product_id=prod_id,
+                    amount=amount,
+                    date=date,
+                    discord_user_id=discord_user_id,
+                    ticket_header_nick=header_nickname,
+                )
+                # Если передали и товар, и сумму (например, игрок назвал цену без учёта промокода) и не нашли —
+                # пробуем поиск только по товару (+ дате).
+                if fallback_res.status == "not_found" and prod_id is not None and amount is not None:
+                    relaxed_res = await self.check_purchase(
+                        nick=nick,
+                        product_id=prod_id,
+                        date=date,
+                        discord_user_id=discord_user_id,
+                        ticket_header_nick=header_nickname,
+                    )
+                    if relaxed_res.status == "ok":
+                        return relaxed_res
+                if fallback_res.status == "ok" or primary_result is None:
+                    return fallback_res
+
+            # Если ID не подошёл и альтернативных критериев ещё нет — подсказываем модели,
+            # что номер мог быть от банка/СБП или с опечаткой, и просим товар, сумму и дату.
+            if primary_result is not None:
+                return IntegrationApiResult(
+                    kind="purchase",
+                    status=primary_result.status,
+                    prompt_context=(
+                        f"ДАННЫЕ ИЗ API SINUSSMP (покупка для ника {nick}): по указанному номеру из сообщения заказ не найден "
+                        "(часто игроки присылают номер банковской операции/СБП, ошибаются в цифре или это старая покупка). "
+                        "НЕ утверждай, что игрок не платил: попроси проверить номер заказа именно в письме easyDonate "
+                        "ИЛИ назвать товар, точную сумму в рублях и дату покупки, чтобы проверить по ним."
+                    ),
+                    recommended_policy="collect_more",
+                    raw_data=primary_result.raw_data,
+                )
 
             return await self.check_purchase(
                 nick=nick,
-                product_id=criteria.get("productId"),
-                amount=criteria.get("amount"),
-                date=criteria.get("date", ""),
                 discord_user_id=discord_user_id,
                 ticket_header_nick=header_nickname,
             )
