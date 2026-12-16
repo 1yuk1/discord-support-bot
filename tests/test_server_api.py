@@ -242,6 +242,57 @@ def test_server_api_rate_limit_and_429_cooldown(monkeypatch):
     assert hit_count == 1
 
 
+def test_live_ticket_nick_and_punishment_phrasing(monkeypatch):
+    from bot import intake
+
+    _enable_api(monkeypatch)
+    seen_calls: list[tuple[str, dict]] = []
+
+    class FakeLiveClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, params=None):
+            seen_calls.append((url, dict(params or {})))
+            if url.endswith("/punishments"):
+                return _FakeResponse(200, {"nick": "Steve", "activeBan": None, "activeMute": None})
+            return _FakeResponse(200, [])
+
+        async def post(self, url, json=None):
+            seen_calls.append((url, dict(json or {})))
+            return _FakeResponse(200, {"result": "NOT_FOUND", "matches": []})
+
+    monkeypatch.setattr("bot.server_api.httpx.AsyncClient", FakeLiveClient)
+    client = ServerApiClient(retry_delay_seconds=0.0)
+
+    # «ник Steve» без двоеточия должен извлекаться из текста
+    res_p = intake.parse_ticket_message("Оплатил на сайте sinussmp.com донат, ник Steve, номер платежа 1234567890123456789, не пришло")
+    assert res_p.facts.get("nickname") == "Steve"
+
+    # «есть ли бан на нике Steve?» должен вызывать /punishments с nick=Steve
+    res_ban_q = intake.parse_ticket_message("А ещё проверь, пожалуйста, есть ли бан на нике Steve?")
+    assert res_ban_q.facts.get("nickname") == "Steve"
+
+    api_res = asyncio.run(
+        client.inspect_ticket_context(
+            "А ещё проверь, пожалуйста, есть ли бан на нике Steve?",
+            channel_name="ticket-0118",
+            known_facts=res_ban_q.facts,
+            discord_user_id=99,
+        )
+    )
+    assert api_res is not None
+    assert api_res.kind == "punishments"
+    assert api_res.status == "ok"
+    assert seen_calls[-1][1] == {"nick": "Steve"}
+
+
 def test_policy_honors_api_auto_resolve_and_escalate():
     meta = [{"id": "donate_not_received", "transfer_to_human": True, "checklist": "nickname,mode,payment_method,payment_proof"}]
     out = policy.StructuredAgentOutput(

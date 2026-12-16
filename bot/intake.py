@@ -22,7 +22,7 @@ _EMOJI_STRIP_RE = re.compile(r"^[^\wа-яА-ЯёЁ]+|[^\wа-яА-ЯёЁ]+$")
 
 _QUEST_NICK_RE = re.compile(r"ваш\s+(?:игровой\s+)?никнейм\s+([A-Za-z0-9_]{3,20})", re.IGNORECASE)
 _INLINE_NICK_RE = re.compile(
-    r"(?:мой\s+ник(?:нейм)?|ник(?:нейм)?\s*[:=-])\s*([A-Za-z0-9_]{3,20})",
+    r"(?:мой\s+ник(?:нейм)?|на\s+нике|ник(?:нейм)?(?:\s*[:=-]|\s+))\s*([A-Za-z0-9_]{3,20})",
     re.IGNORECASE,
 )
 _QUEST_MODE_RE = re.compile(
