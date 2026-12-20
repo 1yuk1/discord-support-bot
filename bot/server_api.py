@@ -69,7 +69,10 @@ _DONATE_CONTEXT_RE = re.compile(
 )
 _INGAME_TRADE_RE = re.compile(r"(?:/order|/ah\b|\bаукцион\w*|\bскупщик\w*)", re.IGNORECASE)
 _BOOSTY_ONLY_RE = re.compile(r"\b(?:boosty|бусти)\b", re.IGNORECASE)
-_SITE_HINT_RE = re.compile(r"\b(?:сайт|sinussmp\.com|easydonate|номер\s+заказа|id\s+платежа)\b", re.IGNORECASE)
+_SITE_HINT_RE = re.compile(
+    r"\b(?:сайт\w*|sinussmp\.com|easydonate|номер\s+заказа|id\s+платежа|сбп|по\s+карте|через\s+карт\w*)\b",
+    re.IGNORECASE,
+)
 
 # Извлечение критериев покупки из текста игрока (и истории).
 _PAYMENT_ID_LABELED_RE = re.compile(

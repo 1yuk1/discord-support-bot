@@ -200,17 +200,6 @@ def parse_ticket_message(
     if m_twinks and m_twinks.group(1).strip():
         facts["twinks"] = m_twinks.group(1).strip()[:80]
 
-    if any(w in lowered for w in ("boosty", "бусти")):
-        facts["payment_method"] = "boosty"
-    elif any(w in lowered for w in ("easydonate", "sinussmp.com", "на сайте", "через сайт")):
-        facts["payment_method"] = "site"
-
-    if any(w in lowered for w in ("скрин чека", "чек прикрепил", "скинул чек", "вот чек")):
-        facts["payment_proof"] = "mentioned"
-
-    if _RGB_CODE_RE.search(text):
-        facts["rgb_code"] = "provided"
-
     # 5. Выделение чистого текста вопроса без служебной обвязки формы
     clean_question = ""
     if is_form:
@@ -222,6 +211,24 @@ def parse_ticket_message(
     if not clean_question:
         stripped_placeholder = _PLACEHOLDER_WARNING_RE.sub(" ", text)
         clean_question = extract_ticket_problem_text(stripped_placeholder)
+
+    # Способ оплаты определяем ТОЛЬКО по тексту вопроса игрока, чтобы шаблонная
+    # автоподсказка Sinus Tikets («используй сервис boosty.to/ingrog») не помечала
+    # все донат-тикеты как Boosty и не блокировала Integration API.
+    clean_lower = (clean_question or "").lower()
+    if any(w in clean_lower for w in ("boosty", "бусти")):
+        facts["payment_method"] = "boosty"
+    elif any(
+        w in clean_lower
+        for w in ("easydonate", "sinussmp.com", "на сайте", "через сайт", "сбп", "по карте", "через карту")
+    ):
+        facts["payment_method"] = "site"
+
+    if any(w in lowered for w in ("скрин чека", "чек прикрепил", "скинул чек", "вот чек")):
+        facts["payment_proof"] = "mentioned"
+
+    if _RGB_CODE_RE.search(text):
+        facts["rgb_code"] = "provided"
 
     return TicketIntakeResult(
         channel_prefix=prefix,

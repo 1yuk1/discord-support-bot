@@ -373,6 +373,59 @@ def test_wrong_payment_id_falls_back_to_product_and_amount_and_relaxes_promo(mon
     assert posts[2] == {"nick": "Steve", "productId": 42, "date": "2026-12-15"}
 
 
+def test_donate_boilerplate_does_not_force_boosty_and_blocks_api(monkeypatch):
+    from bot import intake
+
+    _enable_api(monkeypatch)
+    posts: list[dict] = []
+
+    class FakeSiteClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, params=None):
+            return _FakeResponse(200, [])
+
+        async def post(self, url, json=None):
+            posts.append(dict(json or {}))
+            return _FakeResponse(200, {"result": "FOUND", "matches": [{"status": "WAITING_FOR_PLAYER"}]})
+
+    monkeypatch.setattr("bot.server_api.httpx.AsyncClient", FakeSiteClient)
+    client = ServerApiClient(retry_delay_seconds=0.0)
+
+    # Шапка Sinus Tikets всегда содержит boosty.to/ingrog и слово «бусти» — это НЕ должно помечать тикет как Boosty
+    form_text = (
+        ", создал новый тикет Привет, чтобы задонатить на наш сервер из другой страны используй сервис - "
+        "https://boosty.to/ingrog. Если твой платёж не проходит даже через бусти, напиши в данный тикет\n"
+        "Ваш игровой никнейм Ghoster_2011\n"
+        "Опишите вашу проблему я купил 2 ключа и почему то пришёл только 1 и у меня есть чек\n"
+        "На какой режим делалась покупка? практик"
+    )
+    parsed = intake.parse_ticket_message(form_text, channel_name="donate-19146")
+    assert parsed.facts.get("nickname") == "Ghoster_2011"
+    assert "payment_method" not in parsed.facts
+
+    # На следующем шаге игрок уточняет «я через карту оплатил сбп» — API должен вызываться!
+    res = asyncio.run(
+        client.inspect_ticket_context(
+            "я через карту оплатил сбп, номер заказа 555666777",
+            channel_name="donate-19146",
+            known_facts=parsed.facts,
+            header_nickname="Ghoster_2011",
+            discord_user_id=77,
+        )
+    )
+    assert res is not None
+    assert res.recommended_policy == "auto_resolve"
+    assert posts[-1] == {"nick": "Ghoster_2011", "paymentId": "555666777"}
+
+
 def test_policy_honors_api_auto_resolve_and_escalate():
     meta = [{"id": "donate_not_received", "transfer_to_human": True, "checklist": "nickname,mode,payment_method,payment_proof"}]
     out = policy.StructuredAgentOutput(
