@@ -7,11 +7,14 @@
 что использует бот. Это гарантирует, что индексация и поиск не разъедутся.
 """
 
+import json
 import shutil
+from uuid import uuid4
 import sys
 from pathlib import Path
 
 from bot import settings
+from bot.index_layout import active_directory, input_signature, manifest_path
 from bot.embeddings import MODE_PASSAGE, embedding_fingerprint, format_embedding_text, load_embedder
 from bot.knowledge import (
     KnowledgeError,
@@ -46,23 +49,19 @@ def index_knowledge(knowledge_base: list[dict], embedder, collection) -> None:
         normalize_embeddings=True,
     ).tolist()
 
-    # Удаляем устаревшие ID, которых больше нет в файлах базы знаний
-    try:
-        existing = collection.get(include=[])
-        existing_ids = set(existing.get("ids") or [])
-        obsolete_ids = list(existing_ids - set(current_ids))
-        if obsolete_ids:
-            collection.delete(ids=obsolete_ids)
-            print(f"Удалено устаревших блоков: {len(obsolete_ids)}")
-    except Exception:
-        pass
-
     collection.upsert(
         ids=current_ids,
         embeddings=embeddings,
         documents=[build_document(item) for item in knowledge_base],
         metadatas=[build_metadata(item) for item in knowledge_base],
     )
+    existing = collection.get(include=[])
+    existing_ids = set(existing.get("ids") or [])
+    obsolete_ids = list(existing_ids - set(current_ids))
+    if obsolete_ids:
+        collection.delete(ids=obsolete_ids)
+        print(f"Удалено устаревших блоков: {len(obsolete_ids)}")
+
 
 
 def report(knowledge_base: list[dict]) -> None:
@@ -84,13 +83,26 @@ def report(knowledge_base: list[dict]) -> None:
         print(f"   '{synonym}' -> {', '.join(ids)}")
 
 
-def main() -> None:
+def main(*, if_needed: bool = False) -> None:
     if not settings.AUTO_UPDATE_CHROMA_DB:
         print(
             "Автообновление ChromaDB отключено ([paths].auto_update_chroma_db = false).\n"
             "База данных не изменена."
         )
         raise SystemExit(2)
+
+    signature = input_signature()
+    manifest = manifest_path()
+    if if_needed and manifest.exists():
+        try:
+            active = active_directory()
+            stored = json.loads(manifest.read_text(encoding="utf-8"))
+            if (stored.get("signature") == signature and (active / FTS_FILENAME).is_file()
+                    and (active / "chroma.sqlite3").is_file()):
+                print("База знаний актуальна")
+                return
+        except (ValueError, KeyError, OSError):
+            pass
 
     print("Загрузка базы знаний (.md и .json)...")
     try:
@@ -101,7 +113,8 @@ def main() -> None:
     if not knowledge_base:
         raise SystemExit("База знаний пуста")
 
-    db_path = Path(settings.DB_PATH)
+    generation = uuid4().hex
+    db_path = manifest.parent / "generations" / generation
 
     print(f"Загрузка модели эмбеддингов: {settings.EMBEDDING_MODEL}")
     embedder = load_embedder()
@@ -109,23 +122,34 @@ def main() -> None:
     import chromadb
 
     print(f"Подключение к коллекции '{settings.CHROMA_COLLECTION_NAME}'...")
-    client = chromadb.PersistentClient(path=str(db_path))
-    
-    collection = client.get_or_create_collection(
-        settings.CHROMA_COLLECTION_NAME,
-        metadata={
-            "hnsw:space": settings.CHROMA_DISTANCE_METRIC,
-            **embedding_fingerprint(embedder),
-        },
-    )
+    db_path.mkdir(parents=True)
+    try:
+        client = chromadb.PersistentClient(path=str(db_path))
 
-    print("Индексация векторов и лексического FTS5...")
-    index_knowledge(knowledge_base, embedder, collection)
-    build_fts_index(knowledge_base, db_path / FTS_FILENAME)
+        collection = client.create_collection(
+            settings.CHROMA_COLLECTION_NAME,
+            metadata={
+                "hnsw:space": settings.CHROMA_DISTANCE_METRIC,
+                **embedding_fingerprint(embedder),
+            },
+        )
+
+        print("Индексация векторов и лексического FTS5...")
+        index_knowledge(knowledge_base, embedder, collection)
+        build_fts_index(knowledge_base, db_path / FTS_FILENAME)
+        if collection.count() != len(knowledge_base) or input_signature() != signature:
+            raise RuntimeError("Индекс изменился во время сборки или содержит не все документы")
+        temp = manifest.with_suffix(f".{generation}.tmp")
+        temp.write_text(json.dumps({"generation": generation, "signature": signature}), encoding="utf-8")
+        temp.replace(manifest)
+    except Exception:
+        # Older generations can still be in use by readers.
+        shutil.rmtree(db_path, ignore_errors=True)
+        raise
     report(knowledge_base)
     print("\nИндексация завершена.")
 
 
 if __name__ == "__main__":
-    main()
+    main(if_needed="--if-needed" in sys.argv)
 

@@ -8,6 +8,7 @@ import re
 import sqlite3
 
 from bot import settings
+from bot.index_layout import active_directory
 from bot.embeddings import MODE_QUERY, format_embedding_text, load_embedder
 from bot.intake import normalize_channel_prefix
 from bot.knowledge import build_document, build_metadata, build_search_text, load_knowledge
@@ -150,7 +151,7 @@ class KnowledgeIndex:
             try:
                 results = self._collection.get(
                     where_document={"$contains": term},
-                    limit=limit,
+                    limit=max(16, limit * 4),
                 )
                 docs = results.get("documents") or []
                 metas = results.get("metadatas") or [{} for _ in docs]
@@ -236,10 +237,17 @@ class KnowledgeIndex:
         # doc -> (best_score, metadata)
         candidates_by_doc: dict[str, tuple[float, dict]] = {}
 
+        query_lower = query.lower()
+        exact_terms = {word.lower() for word in re.findall(r"/[a-zA-Z0-9_]+", query)}
+        exact_terms.update(term for term in _EXACT_TECH_TERMS if term in query_lower)
+
         def upsert_candidate(score: float, doc: str, meta: dict) -> None:
             if not doc:
                 return
             adj_score = score + self._category_bonus(channel_name, meta)
+            title = str(meta.get("question", "")).lower()
+            if any(re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", title) for term in exact_terms):
+                adj_score += 0.35
             prev = candidates_by_doc.get(doc)
             if prev is None or adj_score > prev[0]:
                 merged_meta = meta if meta else (prev[1] if prev else {})
@@ -248,7 +256,7 @@ class KnowledgeIndex:
         # 1. Точные совпадения команд (/cmd) и технических терминов
         if settings.ENABLE_HYBRID_SEARCH:
             for doc, meta in self._find_keyword_matches(query, limit=limit):
-                upsert_candidate(1.20, doc, meta)
+                upsert_candidate(0.86, doc, meta)
 
         # 2. Лексический поиск SQLite FTS5 (BM25 по синонимам, заголовкам и русским основам)
         if settings.ENABLE_HYBRID_SEARCH:
@@ -344,7 +352,8 @@ def open_knowledge_index() -> KnowledgeIndex:
 
     logger.info("Подключение к ChromaDB: %s", settings.DB_PATH)
     try:
-        client = chromadb.PersistentClient(path=settings.DB_PATH)
+        directory = active_directory()
+        client = chromadb.PersistentClient(path=str(directory))
     except Exception as exc:
         raise KnowledgeIndexError(f"Не удалось открыть ChromaDB в {settings.DB_PATH}: {exc}") from exc
 
@@ -363,7 +372,7 @@ def open_knowledge_index() -> KnowledgeIndex:
     collection = client.get_collection(settings.CHROMA_COLLECTION_NAME)
     _verify_embedding_compatibility(collection)
 
-    fts_path = Path(settings.DB_PATH) / FTS_FILENAME
+    fts_path = directory / FTS_FILENAME
     if not fts_path.exists():
         try:
             kb_items = load_knowledge()
