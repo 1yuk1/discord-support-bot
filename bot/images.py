@@ -74,13 +74,13 @@ def optimize_image_bytes(
 
             # Маленькие PNG/JPEG без поворота EXIF не пережимаем — сохраняем побитово чёткий шрифт
             if (
-                len(raw_bytes) <= _SKIP_RECOMPRESS_BYTES
-                and mime in ("image/png", "image/jpeg", "image/jpg")
+                len(raw_bytes) <= min(_SKIP_RECOMPRESS_BYTES, max_bytes_limit)
+                and img.format in ("PNG", "JPEG")
                 and orientation == 1
                 and max(width, height) <= max_side
             ):
-                norm_mime = "image/jpeg" if mime == "image/jpg" else mime
-                return raw_bytes, norm_mime
+                img.load()
+                return raw_bytes, Image.MIME[img.format]
 
             img = ImageOps.exif_transpose(img)
             width, height = img.size
@@ -127,7 +127,5 @@ def optimize_image_bytes(
 
             return result_bytes, result_mime
     except Exception as exc:
-        logger.warning("Не удалось обработать изображение через Pillow (%s), проверяю оригинал", exc)
-        if len(raw_bytes) <= max_bytes_limit and mime in ("image/png", "image/jpeg", "image/gif"):
-            return raw_bytes, mime
+        logger.warning("Не удалось обработать изображение через Pillow: %s", exc)
         return None

@@ -59,7 +59,11 @@ def test_needs_history_context_for_dangling_followups():
 
 # ── 2. Images fallback и ограничения размера ─────────────────────────────────
 def test_images_optimize_small_passthrough_and_oversize_guard():
-    small_png = b"\x89PNG\r\n\x1a\n" + b"0" * 128
+    from io import BytesIO
+    from PIL import Image
+    image = BytesIO()
+    Image.new("RGB", (4, 4)).save(image, format="PNG")
+    small_png = image.getvalue()
     out = images.optimize_image_bytes(small_png, "image/png", max_bytes_limit=1024 * 1024)
     assert out is not None
     assert out[1] == "image/png"
