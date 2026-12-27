@@ -81,6 +81,7 @@ def test_generated_settings_cover_all_read_sections(tmp_path):
         env={
             "DISCORD_TOKEN": "t",
             "OPENROUTER_API_KEY": "k",
+            "OPENROUTER_MODEL": "test-model",
             "SETTINGS_PATH": str(target),
             "SYSTEMROOT": "C:\\Windows",
             "PATH": str(Path(sys.executable).parent),

@@ -136,7 +136,7 @@ def parse(text: str) -> list[Incident]:
             author = (meta.group(2) or "").strip()
             continue
 
-        body_lines.append(line)
+        body_lines.append(re.sub(r"^(\\+)(?=## )", lambda m: m[1][1:], line))
 
     flush()
     return incidents
@@ -197,7 +197,9 @@ def render(incidents: list[Incident]) -> str:
             if incident.author:
                 meta += f", автор: {incident.author}"
             parts.append(meta + "\n")
-        parts.append(f"\n{incident.body.strip()}\n")
+        # Escape record delimiters inside user-authored Markdown.
+        body = re.sub(r"(?m)^(\\*)(?=## )", r"\1\\", incident.body.strip())
+        parts.append(f"\n{body}\n")
     return "".join(parts)
 
 

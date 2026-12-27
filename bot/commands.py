@@ -11,6 +11,10 @@ slash- и префиксная обёртки только доставляют 
 """
 
 import asyncio
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+import tomlkit
 import time
 from datetime import datetime
 
@@ -37,47 +41,24 @@ def save_model_to_settings(model_name: str) -> None:
 
     Правка построчная, чтобы сохранить комментарии и порядок ключей.
     """
-    section_header = "[ai.openrouter]"
     path = settings.SETTINGS_PATH
-
-    with open(path, "r", encoding="utf-8") as f:
-        lines = f.readlines()
-
-    new_line = f'model = "{model_name}"\n'
-    in_section = False
-    section_found = False
-    updated = False
-
-    for index, line in enumerate(lines):
-        stripped = line.strip()
-
-        if stripped.startswith("[") and stripped.endswith("]"):
-            # Дошли до следующей секции, а ключ так и не встретили — вставляем.
-            if in_section and not updated:
-                lines.insert(index, new_line)
-                updated = True
-                break
-            in_section = stripped == section_header
-            section_found = section_found or in_section
-            continue
-
-        if in_section and stripped.startswith("model ="):
-            lines[index] = new_line
-            updated = True
-            break
-
-    if not section_found:
-        raise ValueError(f"Секция {section_header} не найдена в {path}")
-
-    if not updated:
-        lines.append(new_line)
-
-    with open(path, "w", encoding="utf-8") as f:
-        f.writelines(lines)
-
-
-# ── Логика команд ────────────────────────────────────────────────────────────
-# Каждая функция возвращает текст ответа и не знает, как он будет доставлен.
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        document = tomlkit.parse(stream.read())
+    section = document.get("ai", {}).get("openrouter")
+    if not isinstance(section, dict):
+        raise ValueError(f"Секция [ai.openrouter] не найдена в {path}")
+    section["model"] = model_name
+    content = tomlkit.dumps(document)
+    if tomlkit.parse(content)["ai"]["openrouter"]["model"] != model_name:
+        raise ValueError("Не удалось проверить изменённую конфигурацию")
+    with NamedTemporaryFile(dir=path.parent, delete=False) as staged:
+        temporary = Path(staged.name)
+    try:
+        temporary.write_bytes(content.encode("utf-8"))
+        temporary.chmod(path.stat().st_mode)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _do_stop(channel, author) -> str:
@@ -211,7 +192,7 @@ async def _collect_transcript(channel, limit: int, exclude_message_id=None) -> s
     """Собирает историю канала для сводки. None — не удалось прочитать."""
     lines: list[str] = []
     try:
-        async for msg in channel.history(limit=limit, oldest_first=True):
+        async for msg in channel.history(limit=limit + int(exclude_message_id is not None), oldest_first=False):
             if exclude_message_id is not None and msg.id == exclude_message_id:
                 continue
             text = extract_message_text(msg)
@@ -225,7 +206,7 @@ async def _collect_transcript(channel, limit: int, exclude_message_id=None) -> s
 
     if not lines:
         return ""
-    return "\n".join(lines)[-_SUMMARY_TRANSCRIPT_LIMIT:]
+    return "\n".join(reversed(lines[:limit]))[-_SUMMARY_TRANSCRIPT_LIMIT:]
 
 
 def _do_model_show() -> str:

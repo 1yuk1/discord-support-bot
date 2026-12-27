@@ -1,1 +1,2 @@
 pytest>=8.0
+tomlkit>=0.13,<1
