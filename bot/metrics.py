@@ -180,7 +180,7 @@ class TokenMetricsTracker:
 
             self._dirty = True
 
-        self.save(force=False)
+        self.save(force=True)
 
     def get_summary(self) -> dict:
         """Возвращает копию всех агрегированных метрик."""

@@ -94,7 +94,8 @@ class ConversationStore:
         self._channels: dict[int, dict] = {}
         # Хранилище нарушений упоминаний: {(guild_id, user_id): {"violations": int, "last_violation_time": float}}
         self._mention_escalations: dict[tuple[int, int], dict] = {}
-        self._dirty = False
+        self._change_version = 0
+        self._saved_version = 0
         self._lock = threading.RLock()
 
     def _storage(self) -> BotStorage:
@@ -155,7 +156,7 @@ class ConversationStore:
         return removed
 
     def mark_dirty(self) -> None:
-        self._dirty = True
+        self._change_version += 1
 
     def touch(self, state: dict) -> None:
         state["last_activity"] = time.time()
@@ -257,7 +258,8 @@ class ConversationStore:
     # ── Сохранение и восстановление через SQLite ─────────────────────────────
     def save(self, force: bool = False) -> None:
         with self._lock:
-            if not force and not self._dirty:
+            version = self._change_version
+            if not force and version == self._saved_version:
                 return
 
             persistable_channels = {
@@ -286,7 +288,7 @@ class ConversationStore:
                     valid_escalations,
                     processed_keep_limit=_PROCESSED_IDS_LIMIT,
                 )
-                self._dirty = False
+                self._saved_version = version
             except Exception as exc:
                 log_exception("Не удалось сохранить состояние тикетов в SQLite", exc)
 

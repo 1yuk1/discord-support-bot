@@ -249,17 +249,12 @@ class BotStorage:
                     proc_ids = sorted(
                         int(mid) for mid in (data.get("processed_message_ids") or ()) if isinstance(mid, int) or str(mid).isdigit()
                     )[-processed_keep_limit:]
+                    conn.execute("DELETE FROM processed_messages WHERE channel_id = ?", (int(channel_id),))
                     if proc_ids:
                         conn.executemany(
                             "INSERT OR IGNORE INTO processed_messages(channel_id, message_id, created_at) VALUES (?, ?, ?)",
                             [(int(channel_id), mid, now) for mid in proc_ids],
                         )
-                        if len(proc_ids) >= processed_keep_limit:
-                            min_keep = proc_ids[0]
-                            conn.execute(
-                                "DELETE FROM processed_messages WHERE channel_id = ? AND message_id < ?",
-                                (int(channel_id), min_keep),
-                            )
 
                 removed_ids = existing_ids - kept_ids
                 for cid in removed_ids:
@@ -613,31 +608,34 @@ class BotStorage:
                             existing_count = conn.execute(
                                 "SELECT COUNT(*) FROM ticket_entries WHERE channel_id = ?", (cid,)
                             ).fetchone()[0]
-                            if existing_count == 0:
-                                for entry in entries:
-                                    if not isinstance(entry, dict):
-                                        continue
-                                    imgs = entry.get("image_urls")
-                                    conn.execute(
-                                        """
-                                        INSERT INTO ticket_entries (
-                                            channel_id, channel_name, timestamp, user_id, username,
-                                            message, bot_response, is_human_transfer, transfer_reason, image_urls_json
-                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                        """,
-                                        (
-                                            cid,
-                                            str(entry.get("channel_name") or channel_name),
-                                            str(entry.get("timestamp") or ""),
-                                            str(entry.get("user_id") or "0"),
-                                            str(entry.get("username") or ""),
-                                            str(entry.get("message") or ""),
-                                            entry.get("bot_response"),
-                                            int(bool(entry.get("is_human_transfer"))),
-                                            entry.get("transfer_reason"),
-                                            json.dumps(imgs, ensure_ascii=False) if imgs else None,
-                                        ),
-                                    )
+                            if existing_count:
+                                # A current dual-written log must not resurrect cleared history.
+                                self._mark_migrated(conn, lkey)
+                                continue
+                            for entry in entries:
+                                if not isinstance(entry, dict):
+                                    continue
+                                imgs = entry.get("image_urls")
+                                conn.execute(
+                                    """
+                                    INSERT INTO ticket_entries (
+                                        channel_id, channel_name, timestamp, user_id, username,
+                                        message, bot_response, is_human_transfer, transfer_reason, image_urls_json
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        cid,
+                                        str(entry.get("channel_name") or channel_name),
+                                        str(entry.get("timestamp") or ""),
+                                        str(entry.get("user_id") or "0"),
+                                        str(entry.get("username") or ""),
+                                        str(entry.get("message") or ""),
+                                        entry.get("bot_response"),
+                                        int(bool(entry.get("is_human_transfer"))),
+                                        entry.get("transfer_reason"),
+                                        json.dumps(imgs, ensure_ascii=False) if imgs else None,
+                                    ),
+                                )
 
                             t_row = conn.execute(
                                 "SELECT history_json, channel_name, human_mode FROM tickets WHERE channel_id = ?",

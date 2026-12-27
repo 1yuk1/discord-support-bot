@@ -96,6 +96,7 @@ def isolated_environment(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "IGNORED_ROLE_IDS", [])
     monkeypatch.setattr(settings, "MESSAGE_DEBOUNCE_SECONDS", 0)
     monkeypatch.setattr(settings, "RATE_LIMIT_ENABLED", False)
+    monkeypatch.setattr(settings, "SQLITE_DB_PATH", str(tmp_path / "bot.db"))
     monkeypatch.setattr(settings, "LOG_ACTIVE_DIR", str(tmp_path / "active"))
     monkeypatch.setattr(settings, "LOG_ARCHIVE_DIR", str(tmp_path / "archives"))
     monkeypatch.setattr(settings, "STATE_SNAPSHOT_FILE", str(tmp_path / "state.json"))

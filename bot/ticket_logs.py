@@ -7,7 +7,11 @@
 """
 
 from datetime import datetime
+from collections import Counter
 import json
+import shutil
+import threading
+import tempfile
 from pathlib import Path
 import time
 import zipfile
@@ -17,6 +21,7 @@ from bot.logging_setup import log_exception, logger
 from bot.storage import get_storage
 from bot.text_utils import sanitize_filename_part
 
+_log_lock = threading.RLock()
 _ACTIVE_LOG_GLOB = "ticket-*.json"
 
 
@@ -110,16 +115,14 @@ def append_entry(
     if image_urls:
         entry["image_urls"] = image_urls
 
-    log_data = load_log(channel)
-    log_data.append(entry)
-    save_log(channel, log_data)
-
-    try:
-        default_active = (Path(settings.LOGS_PATH) / "active").resolve()
-        if Path(settings.LOG_ACTIVE_DIR).resolve() == default_active:
+    with _log_lock:
+        log_data = load_log(channel)
+        log_data.append(entry)
+        save_log(channel, log_data)
+        try:
             get_storage().append_ticket_entry(entry)
-    except Exception as exc:
-        log_exception("Не удалось записать событие тикета в SQLite", exc)
+        except Exception as exc:
+            log_exception("Не удалось записать событие тикета в SQLite", exc)
 
 
 def _channel_name_from_log(log_path: Path) -> str:
@@ -154,59 +157,56 @@ def _archive_path_for(category: str, date_key: str) -> Path:
 def _move_log_into_archive(log_path: Path, category: str, date_key: str) -> Path | None:
     """Кладёт лог в zip и удаляет исходник. Возвращает путь к архиву."""
     archive_path = _archive_path_for(category, date_key)
-    try:
-        arcname = log_path.name
-        with zipfile.ZipFile(archive_path, "a", zipfile.ZIP_DEFLATED) as archive:
-            if arcname in archive.namelist():
-                arcname = f"{log_path.stem}-{int(time.time())}.json"
-            archive.write(log_path, arcname=arcname)
-        log_path.unlink(missing_ok=True)
-        return archive_path
-    except (OSError, zipfile.BadZipFile) as exc:
-        log_exception(
-            "Не удалось заархивировать лог тикета",
-            exc,
-            file=str(log_path),
-            archive=str(archive_path),
-        )
+    raw_id = log_path.stem.removeprefix("ticket-")
+    if not raw_id.isdigit():
         return None
+    channel_id = int(raw_id)
+    with _log_lock:
+        try:
+            db = get_storage()
+            stored = db.load_ticket_entries(channel_id)
+            entries = []
+            if log_path.is_file():
+                entries = json.loads(log_path.read_text(encoding="utf-8"))
+                if not isinstance(entries, list):
+                    raise ValueError("Ожидался список записей тикета")
+            if not stored and not entries:
+                return None
+
+            # Either mirror can lag after an I/O failure. Preserve multiplicity.
+            mirror_counts = Counter(json.dumps(e, sort_keys=True) for e in entries)
+            for entry in stored:
+                key = json.dumps(entry, sort_keys=True)
+                if mirror_counts[key]:
+                    mirror_counts[key] -= 1
+                else:
+                    entries.append(entry)
+            entries.sort(key=lambda e: str(e.get("timestamp", "")))
+
+            with tempfile.TemporaryDirectory(dir=archive_path.parent) as temp_dir:
+                staged = Path(temp_dir) / archive_path.name
+                if archive_path.exists():
+                    shutil.copyfile(archive_path, staged)
+                with zipfile.ZipFile(staged, "a", zipfile.ZIP_DEFLATED) as archive:
+                    name = log_path.name
+                    if name in archive.namelist():
+                        name = f"{log_path.stem}-{time.time_ns()}.json"
+                    archive.writestr(name, json.dumps(entries, ensure_ascii=False, indent=2))
+                staged.replace(archive_path)
+            db.delete_ticket_entries(channel_id)
+            log_path.unlink(missing_ok=True)
+            return archive_path
+        except Exception as exc:
+            log_exception("Не удалось заархивировать лог тикета", exc, file=str(log_path))
+            return None
 
 
 def archive_closed_ticket(channel) -> None:
-    """Архивирует лог закрытого тикета при удалении канала."""
     if not settings.LOG_ARCHIVE_ENABLED:
         return
-
-    channel_id = getattr(channel, "id", None)
-    log_path = get_log_path(channel)
-    if not log_path.exists() and isinstance(channel_id, int):
-        # Страховка: если JSON-файл отсутствовал, но записи есть в SQLite — материализуем перед упаковкой
-        entries = load_log(channel)
-        if entries:
-            save_log(channel, entries)
-
-    if not log_path.exists():
-        return
-
-    channel_name = getattr(channel, "name", "") or ""
-    category = resolve_category(channel_name)
+    category = resolve_category(getattr(channel, "name", "") or "")
     date_key = datetime.now().strftime(settings.LOG_ARCHIVE_DATE_FORMAT)
-
-    archive_path = _move_log_into_archive(log_path, category, date_key)
-    if archive_path:
-        if isinstance(channel_id, int):
-            try:
-                default_active = (Path(settings.LOGS_PATH) / "active").resolve()
-                if Path(settings.LOG_ACTIVE_DIR).resolve() == default_active:
-                    get_storage().delete_ticket_entries(channel_id)
-            except Exception:
-                pass
-        logger.info(
-            "Тикет заархивирован | channel_id=%s | category=%s | archive=%s",
-            getattr(channel, "id", "unknown"),
-            category,
-            archive_path,
-        )
+    _move_log_into_archive(get_log_path(channel), category, date_key)
 
 
 def archive_orphaned_logs() -> None:
@@ -235,14 +235,6 @@ def archive_orphaned_logs() -> None:
         )
         if _move_log_into_archive(log_path, category, date_key):
             archived += 1
-            stem_id = log_path.stem.replace("ticket-", "")
-            if stem_id.isdigit():
-                try:
-                    default_active = (Path(settings.LOGS_PATH) / "active").resolve()
-                    if Path(settings.LOG_ACTIVE_DIR).resolve() == default_active:
-                        get_storage().delete_ticket_entries(int(stem_id))
-                except Exception:
-                    pass
             logger.info(
                 "Safety-net архивирование | file=%s | category=%s",
                 log_path.name,
