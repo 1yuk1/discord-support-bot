@@ -15,6 +15,13 @@ unset TRANSFORMERS_CACHE 2>/dev/null || true
 # не трогает, в отличие от bot/, prompts/ и knowledge/.
 mkdir -p chroma_db logs logs/active logs/archives model_cache data
 
+# Bootstrap can fetch newer sources than the image's installed Python packages.
+# Resolve against the installed environment first so a current image starts offline.
+if ! python -m pip install --disable-pip-version-check --dry-run --no-index --quiet -r requirements.txt; then
+    echo "Устанавливаю зависимости загруженной версии бота..."
+    python -m pip install --disable-pip-version-check -r requirements.txt
+fi
+
 # ── Настройки ────────────────────────────────────────────────────────────────
 # Файл создаётся только при первом старте. Дальше он принадлежит пользователю:
 # правки в settings.toml переживают рестарт. Пересоздать — удалить файл или
