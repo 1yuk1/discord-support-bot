@@ -372,7 +372,7 @@
             "name": "Server Recommended Version",
             "description": "Рекомендуемая версия Minecraft, подставляется в ответы бота",
             "env_variable": "SERVER_RECOMMENDED_VERSION",
-            "default_value": "1.21.10",
+            "default_value": "1.21.11",
             "user_viewable": true,
             "user_editable": true,
             "rules": "nullable|string",

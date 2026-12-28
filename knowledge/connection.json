@@ -23,7 +23,7 @@
         "Включен ли у вас Zapret? Если включен — попробуйте временно выключить его и зайти снова.",
         "С какой версии Minecraft вы пытаетесь подключиться?",
         "Из какой страны вы подключаетесь?",
-        "Подключаетесь к play.sinussmp.ru или play.sinussmp.com?",
+        "Подключаетесь к play.sinussmp.com?",
         "Проблема только с нашим сервером или с другими тоже?",
         "Используете VPN или Proxy при подключении?"
       ],
@@ -33,7 +33,7 @@
         "1. Сначала спросите: включен ли Zapret?",
         "2. Если Zapret включен — попросите временно выключить его, перезапустить лаунчер и попробовать зайти снова",
         "3. Попросите попробовать прямой IP: 87.251.74.8",
-        "4. Уточните страну проживания игрока и адрес подключения: play.sinussmp.ru или play.sinussmp.com",
+        "4. Уточните страну проживания игрока и адрес подключения: play.sinussmp.com или прямой IP 87.251.74.8",
         "5. Если не помогло — попросите выполнить трассировку",
         "6. Для Windows: pathping 87.251.74.8 или tracert 87.251.74.8",
         "7. Для Linux/Mac: traceroute 87.251.74.8",
@@ -64,16 +64,15 @@
     "for_llm": {
       "problem": "Игрок спрашивает как зайти на сервер",
       "diagnostics": [],
-      "quick_answer": "Россия: play.sinussmp.ru | Европа: play.sinussmp.com | Java: {SERVER_SUPPORTED_VERSIONS} (рекомендуется {SERVER_RECOMMENDED_VERSION}) | Bedrock тоже поддерживается",
-      "full_solution": "Для подключения к серверу используйте: play.sinussmp.ru (для России) или play.sinussmp.com (для Европы и других стран). Минимально поддерживаемая версия Java: {SERVER_MIN_VERSION}. Максимально поддерживаемая версия Java: {SERVER_MAX_VERSION}. Рекомендуемая версия: Vanilla {SERVER_RECOMMENDED_VERSION}. Поддерживаемые версии: {SERVER_SUPPORTED_VERSIONS}. Сервер также поддерживает Bedrock Edition (Minecraft на телефонах, консолях и Windows Bedrock).",
+      "quick_answer": "IP: play.sinussmp.com | Java: {SERVER_SUPPORTED_VERSIONS} (рекомендуется {SERVER_RECOMMENDED_VERSION}) | Bedrock тоже поддерживается",
+      "full_solution": "Для подключения к серверу используйте адрес play.sinussmp.com. Минимально поддерживаемая версия Java: {SERVER_MIN_VERSION}. Максимально поддерживаемая версия Java: {SERVER_MAX_VERSION}. Рекомендуемая версия: Vanilla {SERVER_RECOMMENDED_VERSION} и выше. Поддерживаемые версии: {SERVER_SUPPORTED_VERSIONS}. Сервер также поддерживает Bedrock Edition (Minecraft на телефонах, консолях и Windows Bedrock), порт 19132.",
       "steps": [
-        "1. Для игроков из России: используйте адрес play.sinussmp.ru",
-        "2. Для игроков из Европы и других стран: используйте адрес play.sinussmp.com",
-        "3. Минимально поддерживаемая версия Java: {SERVER_MIN_VERSION}",
-        "4. Максимально поддерживаемая версия Java: {SERVER_MAX_VERSION}",
-        "5. Рекомендуемая версия Minecraft Java: Vanilla {SERVER_RECOMMENDED_VERSION}",
-        "6. Bedrock Edition тоже поддерживается",
-        "7. Если не работает, попробуйте прямой IP: 87.251.74.8"
+        "1. Используйте адрес play.sinussmp.com",
+        "2. Минимально поддерживаемая версия Java: {SERVER_MIN_VERSION}",
+        "3. Максимально поддерживаемая версия Java: {SERVER_MAX_VERSION}",
+        "4. Рекомендуемая версия Minecraft Java: Vanilla {SERVER_RECOMMENDED_VERSION} и выше",
+        "5. Bedrock Edition тоже поддерживается (порт 19132)",
+        "6. Если не работает, попробуйте прямой IP: 87.251.74.8"
       ],
       "transfer_to_human": false,
       "immediate_action": "Дать IP, версии Java и упомянуть поддержку Bedrock"
@@ -101,10 +100,10 @@
     "for_llm": {
       "problem": "Игрок спрашивает, можно ли играть с Bedrock Edition",
       "diagnostics": [],
-      "quick_answer": "Да, Bedrock Edition поддерживается (play.sinussmp.ru для РФ, play.sinussmp.com для других стран, порт 19132). ВАЖНО: нельзя заходить с Java и Bedrock под одним ником — потеряете прогресс и донат.",
-      "full_solution": "На сервере поддерживается Bedrock Edition (телефон, консоли, Windows Bedrock), порт по умолчанию 19132. Адрес: play.sinussmp.ru (РФ) или play.sinussmp.com (другие страны). Голосовой чат Plasmo Voice на Bedrock не работает. Если после свежего обновления Minecraft Bedrock пишет «сервер не обновил версию» — нужно дождаться обновления поддержки на сервере. КРИТИЧЕСКИ ВАЖНО: игра на одном нике с Java и Bedrock невозможна (у них разные UUID) — вход с другого издания под тем же ником приводит к необратимой потере прогресса, привилегий, титулов и ключей; переноса между Bedrock и Java нет.",
+      "quick_answer": "Да, Bedrock Edition поддерживается (play.sinussmp.com, порт 19132). ВАЖНО: нельзя заходить с Java и Bedrock под одним ником — потеряете прогресс и донат.",
+      "full_solution": "На сервере поддерживается Bedrock Edition (телефон, консоли, Windows Bedrock), порт по умолчанию 19132. Адрес: play.sinussmp.com. Голосовой чат Plasmo Voice на Bedrock не работает. Если после свежего обновления Minecraft Bedrock пишет «сервер не обновил версию» — нужно дождаться обновления поддержки на сервере. КРИТИЧЕСКИ ВАЖНО: игра на одном нике с Java и Bedrock невозможна (у них разные UUID) — вход с другого издания под тем же ником приводит к необратимой потере прогресса, привилегий, титулов и ключей; переноса между Bedrock и Java нет.",
       "steps": [
-        "1. Подтвердите поддержку Bedrock: адрес play.sinussmp.ru (РФ) или play.sinussmp.com (другие страны), порт 19132",
+        "1. Подтвердите поддержку Bedrock: адрес play.sinussmp.com, порт 19132",
         "2. Предупредите: используйте разные ники для Java и Bedrock (у них разные UUID, вход с другого издания ломает данные и донат)",
         "3. Голосовой чат Plasmo Voice на Bedrock не работает",
         "4. Если пишет «сервер не обновил версию» — ожидайте обновления поддержки новой версии Bedrock"

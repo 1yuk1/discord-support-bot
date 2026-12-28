@@ -623,9 +623,9 @@ MENTION_TIMEOUT_REASON: str = str(
 
 # ── Server facts ─────────────────────────────────────────────────────────────
 _server_cfg = _section("server")
-SERVER_MIN_VERSION: str = _server_cfg.get("min_version", "1.19.4")
-SERVER_MAX_VERSION: str = _server_cfg.get("max_version", "1.21.10")
-SERVER_RECOMMENDED_VERSION: str = _server_cfg.get("recommended_version", "1.21.10")
+SERVER_MIN_VERSION: str = _server_cfg.get("min_version", "1.21.4")
+SERVER_MAX_VERSION: str = _server_cfg.get("max_version", "1.21.11")
+SERVER_RECOMMENDED_VERSION: str = _server_cfg.get("recommended_version", "1.21.11")
 SERVER_SUPPORTED_VERSIONS: str = _server_cfg.get(
     "supported_versions", f"{SERVER_MIN_VERSION}, {SERVER_MAX_VERSION}"
 )

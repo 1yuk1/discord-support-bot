@@ -355,9 +355,9 @@ escalation_reset_days = {integer("MENTION_ESCALATION_RESET_DAYS", 30)}
 reason = {quote(env("MENTION_TIMEOUT_REASON", "Запрещённый пинг участника или роли поддержки"))}
 
 [server]
-min_version = {quote(env("SERVER_MIN_VERSION", "1.19.4"))}
-max_version = {quote(env("SERVER_MAX_VERSION", "1.21.10"))}
-recommended_version = {quote(env("SERVER_RECOMMENDED_VERSION", "1.21.10"))}
+min_version = {quote(env("SERVER_MIN_VERSION", "1.21.4"))}
+max_version = {quote(env("SERVER_MAX_VERSION", "1.21.11"))}
+recommended_version = {quote(env("SERVER_RECOMMENDED_VERSION", "1.21.11"))}
 site_url = {quote(env("SERVER_SITE_URL", "https://sinussmp.com"))}
 boosty_url = {quote(env("SERVER_BOOSTY_URL", "https://boosty.to/ingrog"))}
 
